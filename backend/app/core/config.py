@@ -33,7 +33,7 @@ class Settings(BaseSettings):
     app_name: str = "MDE-NG API"
     app_env: Literal["dev", "prod"] = "dev"
     database_url: str = ""
-    intake_provider: Literal["local", "azure-openai"] = "local"
+    intake_provider: Literal["local", "azure-openai", "openai-compatible", "secondary", "llm"] = "local"
     ai_enabled: bool = True
     ai_external_models_enabled: bool = True
     ai_execution_timeout_seconds: int = Field(180, ge=1, le=180)
@@ -132,6 +132,28 @@ class Settings(BaseSettings):
         secret = self.auth_csrf_signing_secret
         return bytes.fromhex(secret.get_secret_value()) if secret is not None else None
 
+    @property
+    def has_azure_openai_config(self) -> bool:
+        return bool(
+            self.azure_openai_endpoint.strip()
+            and self.azure_openai_deployment.strip()
+            and self.azure_openai_api_key
+            and self.azure_openai_api_key.get_secret_value().strip()
+        )
+
+    @property
+    def has_secondary_llm_config(self) -> bool:
+        return bool(
+            self.secondary_llm_url.strip()
+            and self.secondary_llm_model.strip()
+            and self.secondary_llm_api_key
+            and self.secondary_llm_api_key.get_secret_value().strip()
+        )
+
+    @property
+    def external_llm_enabled(self) -> bool:
+        return bool(self.ai_enabled and self.intake_provider != "local")
+
     @model_validator(mode="after")
     def configure_authentication(self):
         if self.auth_password_min_length > self.auth_password_max_length:
@@ -224,39 +246,54 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def configure_storage(self):
-        if self.intake_provider == "azure-openai":
-            endpoint = urlsplit(self.azure_openai_endpoint)
-            allowed = (
-                ".openai.azure.com",
-                ".cognitiveservices.azure.com",
-                ".services.ai.azure.com",
+        if self.intake_provider != "local":
+            azure_any = bool(
+                self.azure_openai_endpoint.strip()
+                or self.azure_openai_deployment.strip()
+                or (self.azure_openai_api_key and self.azure_openai_api_key.get_secret_value().strip())
             )
-            base_path = endpoint.path.rstrip("/")
-            project_path = (
-                endpoint.hostname
-                and endpoint.hostname.endswith(".services.ai.azure.com")
-                and fullmatch(r"/api/projects/[A-Za-z0-9_-]+/openai/v1", base_path)
-            )
-            if (
-                not endpoint.hostname
-                or not endpoint.hostname.endswith(allowed)
-                or endpoint.scheme != "https"
-                or endpoint.username
-                or endpoint.password
-                or endpoint.port not in (None, 443)
-                or (base_path not in ("", "/openai/v1") and not project_path)
-                or endpoint.query
-                or endpoint.fragment
-            ):
-                raise ValueError(
-                    "Set AZURE_OPENAI_ENDPOINT to an approved Azure OpenAI HTTPS resource URL."
+            validate_azure = azure_any or (self.intake_provider == "azure-openai" and not self.has_secondary_llm_config)
+            if validate_azure:
+                endpoint = urlsplit(self.azure_openai_endpoint)
+                allowed = (
+                    ".openai.azure.com",
+                    ".cognitiveservices.azure.com",
+                    ".services.ai.azure.com",
                 )
-            if (
-                not self.azure_openai_deployment.strip()
-                or not self.azure_openai_api_key
-                or not self.azure_openai_api_key.get_secret_value().strip()
-            ):
-                raise ValueError("Azure OpenAI Intake requires a deployment and API key.")
+                base_path = endpoint.path.rstrip("/")
+                project_path = (
+                    endpoint.hostname
+                    and endpoint.hostname.endswith(".services.ai.azure.com")
+                    and fullmatch(r"/api/projects/[A-Za-z0-9_-]+/openai/v1", base_path)
+                )
+                if (
+                    not endpoint.hostname
+                    or not endpoint.hostname.endswith(allowed)
+                    or endpoint.scheme != "https"
+                    or endpoint.username
+                    or endpoint.password
+                    or endpoint.port not in (None, 443)
+                    or (base_path not in ("", "/openai/v1") and not project_path)
+                    or endpoint.query
+                    or endpoint.fragment
+                ):
+                    raise ValueError(
+                        "Set AZURE_OPENAI_ENDPOINT to an approved Azure OpenAI HTTPS resource URL."
+                    )
+                if (
+                    not self.azure_openai_deployment.strip()
+                    or not self.azure_openai_api_key
+                    or not self.azure_openai_api_key.get_secret_value().strip()
+                ):
+                    raise ValueError("Azure OpenAI Intake requires a deployment and API key.")
+            elif not self.has_secondary_llm_config:
+                raise ValueError(
+                    "External LLM provider requires either Azure OpenAI or LLM_API_URL/SECONDARY_LLM_URL, model, and API key."
+                )
+            else:
+                sec_url = urlsplit(self.secondary_llm_url.strip())
+                if sec_url.scheme != "https" or not sec_url.hostname or sec_url.username or sec_url.password:
+                    raise ValueError("Set LLM_API_URL / SECONDARY_LLM_URL to a valid HTTPS URL.")
             if self.app_env != "dev":
                 raise ValueError(
                     "The Azure OpenAI Intake adapter is enabled for synthetic development only."

@@ -1029,9 +1029,9 @@ def run_langchain_classification(
     sample: list[dict], *, local_only: bool = False,
 ) -> tuple[ReviewSuggestion, str, bool]:
     """Run LangChain classification chain with approved LLM or expert local engine."""
-    provider = "azure-openai" if not local_only and external_provider_configured() else "local"
+    provider = settings.intake_provider if not local_only and external_provider_configured() else "local"
     ai_unavailable = False
-    if provider == "azure-openai":
+    if provider != "local":
         try:
             return azure_suggest(sample), "ai", False
         except DocumentProcessingError:
@@ -1143,7 +1143,7 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
     if suspicious:
         event("ai_human_review_required", "ai_suspicious_evidence")
     local_only = bool(state.get("local_only")) or suspicious
-    provider = "azure-openai" if not local_only and external_provider_configured() else "local"
+    provider = settings.intake_provider if not local_only and external_provider_configured() else "local"
     ai_unavailable = False
 
     # Classify each logical section individually

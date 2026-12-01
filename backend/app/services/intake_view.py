@@ -68,7 +68,7 @@ def public_document(document: dict) -> dict:
     facts = {key: processing[key] for key in (
         "status", "finishedAt", "summary", "retryable", "aiUnavailable", "sources", "allPages",
     ) if key in processing}
-    facts["provider"] = "ai" if processing.get("provider") == "azure-openai" else "local"
+    facts["provider"] = "ai" if processing.get("provider") not in (None, "", "local", "none") else "local"
     if "error" in processing:
         facts["error"] = public_processing_message(processing["error"])
     return {**document, "processing": facts}

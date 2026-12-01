@@ -100,9 +100,8 @@ _execution: ContextVar[Execution | None] = ContextVar("mde_ai_execution", defaul
 def external_enabled() -> bool:
     return (
         settings.app_env == "dev"
-        and settings.ai_enabled
+        and settings.external_llm_enabled
         and settings.ai_external_models_enabled
-        and settings.intake_provider == "azure-openai"
     )
 
 

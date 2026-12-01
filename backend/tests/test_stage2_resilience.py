@@ -355,6 +355,21 @@ class Stage2ResilienceTests(unittest.TestCase):
         self.assertEqual(latest_state["esrsById"]["esr-1"]["triageProcessing"]["status"], "stale")
         self.assertTrue(latest_state["esrsById"]["esr-1"]["triageProcessing"]["isStale"])
 
+    def test_generic_llm_provider_settings_without_azure(self) -> None:
+        from app.core.config import Settings
+
+        generic = Settings(
+            _env_file=None,
+            app_env="dev",
+            intake_provider="openai-compatible",
+            secondary_llm_url="https://api.example.invalid/v1/chat/completions",
+            secondary_llm_model="gpt-4o-mini",
+            secondary_llm_api_key="test-generic-key",
+        )
+        self.assertTrue(generic.external_llm_enabled)
+        self.assertFalse(generic.has_azure_openai_config)
+        self.assertTrue(generic.has_secondary_llm_config)
+
 
 if __name__ == "__main__":
     unittest.main()
