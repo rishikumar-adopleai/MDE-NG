@@ -23,7 +23,20 @@ export function formatCategory(category: string): string {
 
 export function practiceCaseLabel(esr?: ESR): string | undefined {
   if (!esr?.practiceScenario) return;
-  return [esr.sourceReference, 'Practice case', esr.practiceScenario.exercise].filter(Boolean).join(' · ');
+  return [esr.practiceScenario.requestReference || esr.sourceReference, 'Practice case', esr.practiceScenario.exercise].filter(Boolean).join(' · ');
+}
+
+export function caseIdentity(state: WorkspaceState | undefined, esrId: string) {
+  const esr = state?.esrsById[esrId];
+  const veteran = esr ? state?.veteransById[esr.veteranId] : undefined;
+  const displayName = veteran?.displayName?.trim();
+  const reference = esr?.practiceScenario?.requestReference || esr?.sourceReference || veteran?.claimIdentifier || esrId;
+  const rework = esr?.esrType === 'rework' && !/rework\s*#/i.test(reference);
+  return {
+    name: displayName || 'Claimant name unavailable',
+    initials: veteran?.initials || displayName?.split(/\s+/).slice(0, 2).map(word => word[0].toUpperCase()).join('') || '—',
+    reference: rework ? `${reference} · Rework #${esr.reworkDetails?.reworkSequence ?? 1}` : reference,
+  };
 }
 
 const timeZone = 'America/New_York';
@@ -47,6 +60,8 @@ const activityLabels: Partial<Record<ActivityAction, string>> = {
   'intake-exception-reviewed': 'Exception reviewed',
   'intake-exception-resolved': 'Exception resolved',
   'intake-exception-escalated': 'Exception escalated',
+  'simulated-response-recorded': 'Internal review response recorded',
+  'simulated-contention-cancelled': 'Contention cancellation recorded',
 };
 
 export function formatActivityLabel(action: ActivityAction): string {
@@ -58,7 +73,7 @@ export function formatActivityLabel(action: ActivityAction): string {
 export function formatWorkspaceCopy(value: string): string {
   return value
     .replace(/\b(?:local|development) workspace\b/gi, 'workspace')
-    .replace(/\bin (?:this|the) local (?:simulation|workflow)\b/gi, 'in this workspace')
+    .replace(/\bin (?:(?:this|the) local|local) (?:simulation|workflow)\b/gi, 'in this workspace')
     .replace(/\ba (?:local )?simulated\b/gi, 'an internal')
     .replace(/\b(?:local )?simulated\b/gi, match => match[0] === match[0].toUpperCase() ? 'Internal' : 'internal')
     .replace(/\b(?:local|synthetic|seeded) (?=[a-z])/gi, '')
@@ -71,6 +86,7 @@ export const formVersionLabel = (version: string) => version === 'synthetic-v2' 
 
 export function toCaseItem(state: WorkspaceState, esr: ESR): CaseItem {
   const veteran = state.veteransById[esr.veteranId];
+  const identity = caseIdentity(state, esr.id);
   const contentions = getContentionsByESR(state, esr.id);
   const requirements = getRequirementsByESR(state, esr.id);
   const dbqs = getDBQsByESR(state, esr.id);
@@ -88,9 +104,9 @@ export function toCaseItem(state: WorkspaceState, esr: ESR): CaseItem {
   const status = getESRQueueStatus(state, esr.id);
   return {
     id: esr.id,
-    claim: veteran?.claimIdentifier ?? 'Claim identifier unavailable',
-    name: veteran?.displayName ?? 'Veteran record unavailable',
-    initials: veteran?.initials ?? '--',
+    claim: identity.reference,
+    name: identity.name,
+    initials: identity.initials,
     location: [veteran?.city, veteran?.stateCode].filter(Boolean).join(', ') || 'Location unavailable',
     priority,
     exam,

@@ -21,3 +21,6 @@ dependencies = {file = ["requirements.txt"]}
 
 [tool.setuptools.packages.find]
 include = ["app*"]
+
+[tool.setuptools.package-data]
+"app.security" = ["password_blocklist.sha256", "PASSWORD_BLOCKLIST_LICENSE.txt"]

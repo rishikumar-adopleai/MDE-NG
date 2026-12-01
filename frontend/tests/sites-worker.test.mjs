@@ -43,7 +43,7 @@ test("falls back to index.html for an unknown app route", async () => {
 
 test("does not turn missing API or write requests into the app shell", async () => {
   for (const request of [
-    new Request("https://example.test/api/missing", { headers: { accept: "application/json" } }),
+    new Request("https://example.test/api/missing", { headers: { accept: "text/html" } }),
     new Request("https://example.test/flow", { method: "POST", headers: { accept: "text/html" } }),
   ]) {
     let calls = 0;
@@ -59,6 +59,35 @@ test("does not turn missing API or write requests into the app shell", async () 
     assert.equal(response.status, 404);
     assert.equal(calls, 1);
   }
+});
+
+test("applies a document CSP to HTML and the SPA fallback while preserving asset headers", async () => {
+  const env = {
+    ASSETS: {
+      fetch: async (request) => {
+        const path = new URL(request.url).pathname;
+        if (path === "/index.html") return new Response("<html></html>", {
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+        if (path === "/assets/app.js") return new Response("export {};", {
+          headers: { "Content-Type": "text/javascript", "Cache-Control": "public, max-age=3600" },
+        });
+        return new Response("missing", { status: 404 });
+      },
+    },
+  };
+  for (const path of ["/index.html", "/clinical-evaluation"]) {
+    const response = await worker.fetch(new Request(`https://example.test${path}`, {
+      headers: { accept: "text/html" },
+    }), env);
+    const csp = response.headers.get("Content-Security-Policy");
+    assert.match(csp, /script-src 'self';/);
+    assert.match(csp, /frame-ancestors 'none'/);
+    assert.equal(response.headers.get("X-Content-Type-Options"), "nosniff");
+  }
+  const asset = await worker.fetch(new Request("https://example.test/assets/app.js"), env);
+  assert.equal(asset.headers.get("Content-Security-Policy"), null);
+  assert.equal(asset.headers.get("Cache-Control"), "public, max-age=3600");
 });
 
 test("emits the files required by Sites packaging", async () => {

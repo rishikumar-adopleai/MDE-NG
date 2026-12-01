@@ -9,7 +9,9 @@ export const getExaminationsByESR = (state: WorkspaceState, esrId: EntityId) => 
 export const getAppointmentsByExamination = (state: WorkspaceState, examinationId: EntityId) => Object.values(state.appointmentsById).filter((item) => item.examinationId === examinationId);
 export const getDBQsByExamination = (state: WorkspaceState, examinationId: EntityId) => Object.values(state.dbqsById).filter((item) => item.examinationId === examinationId);
 export const getDBQsByESR = (state: WorkspaceState, esrId: EntityId) => Object.values(state.dbqsById).filter((item) => item.esrId === esrId);
-export const getWorkItemsByStage = (state: WorkspaceState, stage: StageKey) => Object.values(state.workItemsById).filter((item) => item.stage === stage && item.status !== 'completed' && item.status !== 'cancelled');
+export const getWorkItemsByStage = (state: WorkspaceState, stage: StageKey) => Object.values(state.workItemsById)
+  .filter((item) => item.stage === stage && item.status !== 'completed' && item.status !== 'cancelled')
+  .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
 export const getQAFindingById = (state: WorkspaceState, findingId: EntityId) => state.qaFindingsById[findingId];
 export const getDeliveryEventsByPackage = (state: WorkspaceState, packageId: EntityId) => Object.values(state.deliveryEventsById).filter((item) => item.packageId === packageId).sort((a, b) => a.recordedAt.localeCompare(b.recordedAt));
 export const getAIInsight = (state: WorkspaceState, esrId: EntityId, stage: StageKey) => Object.values(state.aiInsightsById).find((item) => item.esrId === esrId && item.stage === stage);
@@ -88,7 +90,8 @@ export function refreshWorkItems(state: WorkspaceState, now = new Date().toISOSt
       return finding?.severity === 'blocking' && ['open', 'correction-requested'].includes(finding.status);
     });
     if (hasActiveContention(state.dbqsById[review.dbqId]?.contentionIds ?? []) && !state.esrsById[review.esrId]?.workflowClosedAt && ['queued', 'in-review', 'returned'].includes(review.status)) {
-      openWorkItem(state, makeBase(review.esrId, review.id, 'qa-review', 'Internal QA', state.dbqsById[review.dbqId]?.formType ?? 'QA review', state.esrsById[review.esrId]?.priority ?? 'routine', openBlocking ? ['Blocking finding needs disposition'] : [], review.status === 'in-review' ? 'in-progress' : 'queued'), now, next);
+      const qaPriority = review.isVaReportFix ? 'urgent' : (state.esrsById[review.esrId]?.priority ?? 'routine');
+      openWorkItem(state, makeBase(review.esrId, review.id, 'qa-review', 'Internal QA', state.dbqsById[review.dbqId]?.formType ?? 'QA review', qaPriority, openBlocking ? ['Blocking finding needs disposition'] : [], review.status === 'in-review' ? 'in-progress' : 'queued'), now, next);
     }
   });
 
@@ -97,9 +100,30 @@ export function refreshWorkItems(state: WorkspaceState, now = new Date().toISOSt
     const isPendingClosure = item.simulatedResponse === 'accepted' && !esr?.workflowClosedAt;
     if (item.preparationStatus !== 'closed' && !esr?.workflowClosedAt) {
       const blocked = item.validationStatus === 'blocked' || item.blockingReasons.length > 0;
-      const title = item.simulatedResponse === 'awaiting-response' ? 'Record simulated package response' : isPendingClosure ? 'Complete ESR reconciliation' : 'Review results package';
+      const title = esr?.esrType === 'rework'
+        ? `Rework Delivery (${esr.reworkDetails?.reworkCategory ?? 'rework'})`
+        : item.simulatedResponse === 'awaiting-response'
+          ? 'Record simulated package response'
+          : isPendingClosure
+            ? 'Complete ESR reconciliation'
+            : 'Review results package';
       openWorkItem(state, makeBase(item.esrId, item.id, 'results-package', 'VA Delivery & Review', title, esr?.priority ?? 'routine', item.blockingReasons, blocked ? 'blocked' : 'queued'), now, next);
     }
+  });
+
+  // Ensure incoming VA Rework ESRs awaiting assessment or clarification surface in VA Delivery & Review
+  Object.values(state.esrsById).forEach((esr) => {
+    if (esr.esrType !== 'rework' || esr.workflowClosedAt) return;
+    const hasOpenPkg = Object.values(state.resultsPackagesById).some((p) => p.esrId === esr.id && p.preparationStatus !== 'closed');
+    if (hasOpenPkg) return;
+    const rd = esr.reworkDetails;
+    if (rd?.assessmentStatus === 'assessed' && rd?.reworkRoute !== 'pending-clarification') return;
+    const label = rd?.assessmentStatus === 'pending-assessment'
+      ? `Assess VA Rework ESR (${rd.reworkCategory})`
+      : 'Rework Pending VA Clarification';
+    const isBlocked = rd?.reworkRoute === 'pending-clarification';
+    const blocking = isBlocked ? ['Awaiting VA clarification before routing'] : [];
+    openWorkItem(state, makeBase(esr.id, esr.id, 'esr', 'VA Delivery & Review', label, esr.priority, blocking, isBlocked ? 'blocked' : 'queued'), now, next);
   });
 
   return { ...state, workItemsById: next };
@@ -132,7 +156,7 @@ export function getESRQueueStatus(state: WorkspaceState, esrId: string): string 
   const esr = state.esrsById[esrId];
   if (!esr) return 'Unavailable';
   const hasIntakeIssues = Object.values(state.intakeExceptionsById).some((item) => item.esrId === esrId && item.status === 'open');
-  if (esr.workflowClosedAt) return esr.workflowDisposition === 'cancelled' ? 'Cancelled in local simulation' : 'Completed in local simulation';
+  if (esr.workflowClosedAt) return esr.workflowDisposition === 'cancelled' ? 'Cancelled in this workspace' : 'Completed in this workspace';
   if (hasIntakeIssues) return 'Intake exception';
   const dbqs = getDBQsByESR(state, esrId);
   const openFindings = Object.values(state.qaFindingsById).some((item) => item.esrId === esrId && item.severity === 'blocking' && ['open', 'correction-requested'].includes(item.status));

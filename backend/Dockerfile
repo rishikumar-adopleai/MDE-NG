@@ -13,4 +13,4 @@ COPY frontend/server /srv/frontend/server
 COPY frontend/src /srv/frontend/src
 RUN mkdir -p data && pip install --no-cache-dir .
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "9090"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "9090", "--no-proxy-headers", "--no-access-log"]

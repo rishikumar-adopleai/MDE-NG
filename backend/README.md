@@ -7,12 +7,12 @@ Requires Python 3.12 and Node.js 24. Run from the repository root:
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -e ./backend
-APP_ENV=dev .venv/bin/python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 9090
+APP_ENV=dev .venv/bin/python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 9090 --no-proxy-headers --no-access-log
 ```
 
 `backend/requirements.txt` is the dependency list for both editable installs and Docker. To install dependencies only in an active virtual environment, run `python -m pip install -r backend/requirements.txt` from the repository root and run backend modules from `backend/`.
 
-Workspace records, uploads and reference files are stored in `backend/data/mde-ng-dev.sqlite3`; accounts and sessions are stored in `backend/data/mde-ng-accounts.sqlite3`. These files are private and intentionally not tracked by Git. The backend discovers Node.js 24 or newer automatically. Set `NODE_BINARY` only to select a specific executable. Browser signup creates an Intake account. To create an administrator, run `.venv/bin/python -m app.provision_account` and enter the account details at the hidden prompts.
+Workspace records, uploads, and reference files are stored in `backend/data/mde-ng-dev.sqlite3`. Accounts and sessions use the separate Git-ignored `backend/data/mde-ng-accounts.sqlite3`. The backend discovers Node.js 24 or newer automatically. Set `NODE_BINARY` only to select a specific executable. Run `.venv/bin/python -m app.provision_account --role admin` to create a local administrator using hidden prompts. Browser signup is disabled by default. Before starting the API with a pre-Layer 2 account database, follow the [backup and migration instructions](../docs/security/SECURITY_LAYER_02.md#account-database-migration).
 
 Back up both databases using SQLite's backup facility, or stop the API before copying them. On a new checkout, restore the populated files into `backend/data/` **before starting the API**. For a new empty workspace with access to the original source package, run `.venv/bin/python -m app.import_references /absolute/path/to/package` from the repository root once. It imports only the required XML, schema, and catalog files, verifies an identical repeat import, and never overwrites a different library. Normal operation and restarts do not need the source package. An empty workspace database without imported references reports a missing library rather than silently generating an empty queue.
 
@@ -26,7 +26,9 @@ Set `APP_ENV=prod`, an explicit PostgreSQL `DATABASE_URL`, `JWT_ISSUER`, `JWT_AU
 
 - `GET /api/health` checks database connectivity and reports the backend mode.
 - `GET /api/runtime` reports mode, authentication requirements, and simulation availability.
-- `POST /api/auth/signup`, `POST /api/auth/login`, and `POST /api/auth/logout` manage local accounts and HttpOnly sessions.
+- `POST /api/auth/login` starts a local HttpOnly session. `POST /api/auth/signup` is available in explicitly configured self-registration mode.
+- `POST /api/auth/activity`, `POST /api/auth/logout`, `POST /api/auth/logout-all`, and `POST /api/auth/password` manage authenticated development sessions.
+- `PATCH /api/auth/accounts/{account_id}` lets a signed-in development administrator disable, reactivate, or change the role of another local account.
 - `GET /api/workspace`, `GET /api/cases`, and `GET /api/cases/{esr_id}` read persisted data.
 - `GET /api/workspace/work-items/{work_id}` returns the server-derived detail for the selected Scheduling, Clinical Evaluation, Internal QA, or VA Delivery & Review item in development mode.
 - `POST /api/workspace/commands` supports development workflow actions with a revision and a UUID `Idempotency-Key`.
