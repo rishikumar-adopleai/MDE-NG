@@ -5,9 +5,8 @@ import subprocess
 from functools import lru_cache
 from pathlib import Path
 
-from fastapi import HTTPException
-
 from app.core.config import BACKEND_ROOT
+from app.security.errors import PublicError
 
 MINIMUM_NODE_MAJOR = 24
 
@@ -37,7 +36,7 @@ def resolve_node_binary(override: str, *, development: bool) -> str:
         binary = shutil.which(os.path.expanduser(override))
         if binary and supports_workflow(binary):
             return os.path.abspath(binary)
-        raise HTTPException(503, "NODE_BINARY must point to an executable Node.js 24 or newer.")
+        raise PublicError(503, "NODE_BINARY must point to an executable Node.js 24 or newer.")
 
     for directory in os.get_exec_path():
         binary = shutil.which("node", path=directory)
@@ -48,4 +47,4 @@ def resolve_node_binary(override: str, *, development: bool) -> str:
             binary = shutil.which(str(candidate))
             if binary and supports_workflow(binary):
                 return os.path.abspath(binary)
-    raise HTTPException(503, "Install Node.js 24 or newer and add it to the server PATH, or set NODE_BINARY.")
+    raise PublicError(503, "Install Node.js 24 or newer and add it to the server PATH, or set NODE_BINARY.")
