@@ -133,7 +133,7 @@ export interface ReworkDetails {
   requestReceivedAt: string;
   acknowledgedAt?: string;
   assessmentStatus: 'pending-assessment' | 'assessed';
-  reworkRoute?: 'report-correction' | 'additional-exam-deferred' | 'technical-delivery-issue' | 'pending-clarification';
+  reworkRoute?: 'report-correction' | 'additional-exam' | 'additional-exam-deferred' | 'technical-delivery-issue' | 'pending-clarification';
   assessmentNote?: string;
   assessedBy?: EntityId;
   assessedAt?: string;
@@ -406,6 +406,7 @@ export interface EvidenceDocument extends VersionedEntity {
   category: EvidenceCategory;
   sourceReference: string;
   sourceHash?: string;
+  security?: { status: 'clean' | 'synthetic' | 'legacy-synthetic' | 'unavailable'; originalId?: EntityId };
   administrativeOnly?: boolean;
   pageCount: number;
   classifiedPageCount: number;

@@ -503,9 +503,9 @@ class Stage5EnhancedTests(unittest.TestCase):
             db.add(WorkspaceSnapshot(id="mde-ng-demo-workspace", state=state, revision=1))
             db.commit()
 
-            j1 = enqueue_qa_audit_job(db, "qa-1", force=False)
+            j1 = enqueue_qa_audit_job(db, "qa-1", actor_id="fixture-reviewer", force=False)
             db.commit()
-            j2 = enqueue_qa_audit_job(db, "qa-1", force=False)
+            j2 = enqueue_qa_audit_job(db, "qa-1", actor_id="fixture-reviewer", force=False)
             db.commit()
             self.assertEqual(j1, j2)
             jobs = db.scalars(select(Stage5QAAuditJob)).all()

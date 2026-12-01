@@ -56,11 +56,14 @@ class ReferenceStoreTests(unittest.TestCase):
         self.assertEqual(reference_forms()[0]["fieldCount"], 1)
 
     def test_missing_library_is_unavailable(self):
-        ReferenceFile.__table__.create(self.engine)
-        for lookup in (reference_paths, lambda: reference_bytes(EXCHANGE_SCHEMA)):
-            with self.assertRaises(HTTPException) as error:
-                lookup()
-            self.assertEqual(error.exception.status_code, 503)
+        for condition in ("missing table", "empty table"):
+            with self.subTest(condition=condition):
+                if condition == "empty table":
+                    ReferenceFile.__table__.create(self.engine)
+                for lookup in (reference_paths, lambda: reference_bytes(EXCHANGE_SCHEMA)):
+                    with self.assertRaises(HTTPException) as error:
+                        lookup()
+                    self.assertEqual(error.exception.status_code, 503)
 
     def test_development_rejects_external_database(self):
         with self.assertRaisesRegex(ValueError, "requires a SQLite"):

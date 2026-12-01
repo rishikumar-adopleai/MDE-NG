@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { caseIdentity } from './presentation';
 import { matchCoordinatedScheduling, matchSchedulingOptions } from '../data/repositories/workspaceApi';
 import type {
   CoordinatedMatchResponse,
@@ -1130,9 +1131,9 @@ export function SchedulingPage({
                       }}
                     >
                       <span className="intake-queue-row-main">
-                        <strong>{c.claimantName}</strong>
+                        <strong>{caseIdentity(state, c.esrId).name}</strong>
                         <small>
-                          {c.claimIdentifier} · {c.approvedCount} exam{c.approvedCount === 1 ? '' : 's'}
+                          {caseIdentity(state, c.esrId).reference} · {c.approvedCount} exam{c.approvedCount === 1 ? '' : 's'}
                           {(c.priority as string) === 'expedited' || (c.priority as string) === 'urgent' ? ' · Expedited' : ''}
                         </small>
                       </span>
@@ -1182,8 +1183,8 @@ export function SchedulingPage({
             aria-label={`Scheduling details for ${activeCase.claimantName}`}
             tabIndex={0}
           >
-            <RecordHeader name={activeCase.claimantName} initials={activeCase.initials}
-              metadata={<><span>{activeCase.claimIdentifier}</span><span>· Priority: {activeCase.priority}</span></>}
+            <RecordHeader name={caseIdentity(state, activeCase.esrId).name} initials={caseIdentity(state, activeCase.esrId).initials}
+              metadata={<><span>{caseIdentity(state, activeCase.esrId).reference}</span><span>· Priority: {activeCase.priority}</span></>}
               summary={<><Phone size={13} aria-hidden="true" /> {activeCase.phone} · {activeCase.email}</>}
               actions={
                 <Status

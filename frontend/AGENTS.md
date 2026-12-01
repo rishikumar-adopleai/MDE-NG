@@ -35,6 +35,9 @@ Build app UI in `src/`. Keep `.openai/hosting.json`, `worker/index.js`, `scripts
 - Put Sign out in the top-bar user account menu and omit the environment badge.
 - Display workflow timestamps in `America/New_York` with the applicable EST or EDT abbreviation.
 - Keep source originals server-side and display document details and cited excerpts in the workspace.
+- In Internal QA, align the audit, review tabs, and signed report to the same panel edges. Use one document row style for citations and linked evidence, with readable titles and page labels that open the shared source drawer.
+- Keep signed report labels and paragraphs on the same left edge and preserve the original line breaks.
+- Use individually bordered buttons with visible gaps and a filled active state for the VA Delivery & Review sections.
 - In Intake and Medical Triage, lead each evidence review with a short paragraph, key points and known gaps. Keep cited source text available on demand in a keyboard-scrollable reader; long document lists must not push the workflow actions down the page.
 - Use workflow language in the interface and omit environment labels. State unavailable external actions clearly and retain the upload confirmation for claimant records.
 - Omit “Simulated” badges and use “internal review” for local delivery activity. Keep the external transmission status explicit.

@@ -2,16 +2,18 @@ import './delivery-sections.css';
 import { StageHeading } from './StageHeading';
 import { RecordHeader } from './RecordHeader';
 import { HeadingText } from '../HeadingText';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Activity, AlertTriangle, ArrowRight, BarChart3, CheckCircle2, FileText, Inbox, ListChecks, Loader2, RefreshCw, Send } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { loadEcrRecords, recordEcr, type EcrRecord } from '../data/repositories/workspaceApi';
 import type { ReworkAnalyticsRecord, StageKey } from '../domain/model';
+import { getWorkItemsByStage } from '../domain/selectors';
 import {
   computeEsrCompletionStatus,
   computeReconciliationFindings,
 } from '../services/workflowService';
 import type { deliveryView } from '../../server/stageViews';
-import { formatStatus, formatWorkspaceCopy } from './presentation';
+import { caseIdentity, formatStatus, formatWorkspaceCopy } from './presentation';
 import { ActionFeedback, dateLabel, StageActions, StageBlock, StageHandoff, StageWorkbench, useStageAction, type StageProps } from './StageWorkbench';
 import { Status } from './shared';
 
@@ -19,6 +21,44 @@ type DeliveryDetail = ReturnType<typeof deliveryView>;
 type Response = 'accepted' | 'report-fix' | 'new-exam-requested';
 type Stage6Section = 'ready' | 'submitted' | 'inbox' | 'in-progress' | 'reconcile';
 const labelFor = (value: string) => formatWorkspaceCopy(formatStatus(value));
+
+function ECRTracker({ esrId }: { esrId: string }) {
+  const [reference, setReference] = useState('');
+  const [receivedAt, setReceivedAt] = useState('');
+  const [submittedAt, setSubmittedAt] = useState('');
+  const [records, setRecords] = useState<EcrRecord[]>([]);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const controller = new AbortController();
+    loadEcrRecords(esrId, controller.signal).then(data => {
+      if (!controller.signal.aborted) setRecords(data.records);
+    }).catch(failure => {
+      if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : 'Could not load ECR reconsiderations.');
+    });
+    return () => controller.abort();
+  }, [esrId]);
+  const save = async () => {
+    setError('');
+    try {
+      const result = await recordEcr({
+        reworkEsrId: esrId, ecrReference: reference, receivedAt, challengeSubmittedAt: submittedAt || null,
+      });
+      setRecords(existing => [...existing, result.record]);
+      setReference(''); setReceivedAt(''); setSubmittedAt('');
+    } catch (e) { setError(e instanceof Error ? e.message : 'Could not save ECR reconsideration.'); }
+  };
+  return <section className="delivery-ecr-tracker" aria-label="ECR reconsideration tracker">
+    <h3>ECR reconsideration · 7 calendar days</h3>
+    {records.map(record => <p key={record.id}><b>{record.ecrReference}</b> · Received {record.receivedAt.slice(0,10)} · Challenge due {record.challengeDeadline} · {record.status}{record.challengeSubmittedAt ? ` · Filed ${record.challengeSubmittedAt.slice(0,10)}` : ''}</p>)}
+    <div className="delivery-report-links">
+      <label className="intake-field"><span>ECR reference</span><input value={reference} onChange={e => setReference(e.target.value)} /></label>
+      <label className="intake-field"><span>ECR received</span><input type="date" value={receivedAt} onChange={e => setReceivedAt(e.target.value)} /></label>
+      <label className="intake-field"><span>Challenge filed (optional)</span><input type="date" value={submittedAt} onChange={e => setSubmittedAt(e.target.value)} /></label>
+      <button type="button" className="intake-secondary" disabled={!reference.trim() || !receivedAt} onClick={() => void save()}>Record ECR</button>
+    </div>
+    {error && <p role="alert" className="stage-error">{error}</p>}
+  </section>;
+}
 
 function LocalResponse({ detail, onRework }: { detail: DeliveryDetail; onRework: (stage: StageKey, entityId?: string) => void }) {
   const { recordSimulatedPackageResponse } = useWorkspace();
@@ -56,14 +96,12 @@ function LocalResponse({ detail, onRework }: { detail: DeliveryDetail; onRework:
 }
 
 function Reconciliation({ detail, onRework, onClosed }: { detail: DeliveryDetail; onRework: (stage: StageKey, entityId?: string) => void; onClosed: () => void }) {
-  const { state, recordSimulatedContentionCancellation, createReconciliationTask, completeReconciliationTask, recordDeliveryReview, closeESR } = useWorkspace();
+  const { state, recordSimulatedContentionCancellation, createReconciliationTask, completeReconciliationTask, closeESR } = useWorkspace();
   const cancelAction = useStageAction();
   const taskAction = useStageAction();
-  const staffAction = useStageAction();
   const closeAction = useStageAction();
   const [target, setTarget] = useState('');
   const [cancelNote, setCancelNote] = useState('');
-  const [staffNote, setStaffNote] = useState('');
   const [taskNote, setTaskNote] = useState('');
   const [resolution, setResolution] = useState<Record<string, string>>({});
   const [completingTaskId, setCompletingTaskId] = useState<string>();
@@ -71,7 +109,6 @@ function Reconciliation({ detail, onRework, onClosed }: { detail: DeliveryDetail
   const { pack } = detail;
   const cancellable = detail.contentions.filter(item => !['accepted', 'cancelled', 'rap-delivered'].includes(item.simulatedDisposition ?? 'pending'));
   const findings = state ? computeReconciliationFindings(state, pack.esrId) : [];
-  const staffNotes = detail.timeline.filter(event => event.eventType === 'staff-reconciliation-recorded');
   const completedTasks = detail.timeline.filter(event => event.eventType === 'reconciliation-task-completed');
 
   return <>
@@ -145,32 +182,6 @@ function Reconciliation({ detail, onRework, onClosed }: { detail: DeliveryDetail
           <ul className="stage-records">{completedTasks.map(ev => <li key={ev.id}><div className="stage-card-header"><b>Task resolved</b><small>{dateLabel(ev.recordedAt)}</small></div><p>{formatWorkspaceCopy(ev.details)}</p></li>)}</ul>
         </details>
       )}
-    </StageBlock>
-    <StageBlock title={`Staff review notes (${staffNotes.length})`} description="Saved review notes remain attached to this package and appear in the Activity timeline.">
-      {staffNotes.length > 0 ? (
-        <ul className="stage-records">
-          {staffNotes.map(ev => (
-            <li key={ev.id}>
-              <div className="stage-card-header">
-                <b>Staff review note</b>
-                <small>{dateLabel(ev.recordedAt)}</small>
-              </div>
-              <p>{formatWorkspaceCopy(ev.details)}</p>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p className="stage-muted">No staff review notes saved yet.</p>
-      )}
-      <details open={staffNotes.length === 0}><summary>Record staff review note</summary>
-        <label className="intake-field">Staff note<textarea rows={2} maxLength={3000} value={staffNote} onChange={event => setStaffNote(event.target.value)} /></label>
-        <ActionFeedback result={staffAction.feedback} pending={staffAction.pending} pendingText="Saving staff review note…" />
-        <StageActions>
-          <button type="button" className="intake-secondary" disabled={staffAction.pending || !staffNote.trim()} onClick={() => void staffAction.execute(() => recordDeliveryReview(pack.id, staffNote), () => setStaffNote(''))}>
-            {staffAction.pending ? <><Loader2 size={14} className="delivery-spin" /> Saving review note…</> : 'Save review note'}
-          </button>
-        </StageActions>
-      </details>
     </StageBlock>
     <div className="stage-action-footer">
       {detail.closureBlockers.length ? <ul className="stage-list">{detail.closureBlockers.map(reason => <li key={reason}>{formatWorkspaceCopy(reason)}</li>)}</ul> :
@@ -476,7 +487,7 @@ function ReworkInboxView({
 }) {
   const { state, assessReworkESR } = useWorkspace();
   const { pending, feedback, execute } = useStageAction();
-  const [routeByEsr, setRouteByEsr] = useState<Record<string, 'report-correction' | 'additional-exam-deferred' | 'technical-delivery-issue' | 'pending-clarification'>>({});
+  const [routeByEsr, setRouteByEsr] = useState<Record<string, 'report-correction' | 'additional-exam' | 'additional-exam-deferred' | 'technical-delivery-issue' | 'pending-clarification'>>({});
   const [noteByEsr, setNoteByEsr] = useState<Record<string, string>>({});
   const [clarByEsr, setClarByEsr] = useState<Record<string, string>>({});
   const [defByEsr, setDefByEsr] = useState<Record<string, ReworkAnalyticsRecord['deficiencyCategory']>>({});
@@ -501,7 +512,7 @@ function ReworkInboxView({
             return (
               <li key={esr.id} style={{ padding: 12, borderRadius: 8, background: '#f8fbf9', border: '1px solid #d5e5dd', marginBottom: 10 }}>
                 <div className="stage-card-header">
-                  <b>{esr.id} · Original: {rd.originalEsrId} (Rework #{rd.reworkSequence})</b>
+                  <span><b>{caseIdentity(state, esr.id).name}</b><br /><small>{caseIdentity(state, esr.id).reference}</small></span>
                   <Status text={rd.reworkRoute === 'pending-clarification' ? 'Pending VA Clarification' : labelFor(rd.reworkCategory)} tone="amber" />
                 </div>
                 <p style={{ margin: '6px 0' }}>
@@ -520,8 +531,8 @@ function ReworkInboxView({
                 <div className="stage-field-grid" style={{ marginTop: 8 }}>
                   <label className="intake-field">Required Action Route
                     <select value={route} onChange={e => setRouteByEsr({ ...routeByEsr, [esr.id]: e.target.value as typeof route })}>
-                      <option value="report-correction">Medical report correction (Stage 4 → Stage 5 → Stage 6)</option>
-                      <option value="additional-exam-deferred">Additional examination required (Flag deferred for now)</option>
+                      <option value="report-correction">Medical report correction (Stage 5 Internal QA first)</option>
+                      <option value="additional-exam">Additional examination required (Reopen Stage 3 Scheduling)</option>
                       <option value="technical-delivery-issue">Technical delivery issue (Route to Stage 6)</option>
                       <option value="pending-clarification">Unclear VA instructions (Hold for clarification)</option>
                     </select>
@@ -569,7 +580,8 @@ function ReworkInboxView({
                       correctiveAction: noteByEsr[esr.id] ?? '',
                       clarificationRequestNote: clarByEsr[esr.id],
                     }), () => {
-                      if (route === 'report-correction') onNavigate('Clinical Evaluation', esr.id);
+                      if (route === 'report-correction') onNavigate('Internal QA', esr.id);
+                      if (route === 'additional-exam' || route === 'additional-exam-deferred') onNavigate('Scheduling', esr.id);
                       if (route === 'technical-delivery-issue') onOpenReady(esr.id);
                     })}
                   >
@@ -591,6 +603,11 @@ export function DeliveryPage(props: StageProps) {
   const [section, setSection] = useState<Stage6Section>('ready');
   const [notice, setNotice] = useState<{ esrId: string; stage?: StageKey; entityId?: string }>();
 
+  const newestFirst = <T,>(items: T[], timestamp: (item: T) => string) => [...items].sort((a, b) => {
+    const aTime = Date.parse(timestamp(a)) || 0;
+    const bTime = Date.parse(timestamp(b)) || 0;
+    return bTime - aTime;
+  });
   const esrs = Object.values(state?.esrsById ?? {});
   const packages = Object.values(state?.resultsPackagesById ?? {});
   const submittedPackages = packages.filter(p => (p.submissions?.length ?? 0) > 0);
@@ -599,16 +616,30 @@ export function DeliveryPage(props: StageProps) {
   const analyticsList = Object.values(state?.reworkAnalyticsById ?? {});
 
   const [selected, setSelected] = useState<Partial<Record<Stage6Section, string>>>({});
-  const inbox = reworkEsrs.filter(e => e.reworkDetails?.assessmentStatus === 'pending-assessment' || e.reworkDetails?.reworkRoute === 'pending-clarification');
-  const caseRow = (id: string, esrId: string, kind: string) => {
+  const inbox = newestFirst(
+    reworkEsrs.filter(e => e.reworkDetails?.assessmentStatus === 'pending-assessment' || e.reworkDetails?.reworkRoute === 'pending-clarification'),
+    e => e.reworkDetails?.requestReceivedAt || e.createdAt,
+  );
+  const inboxIds = new Set(inbox.map(esr => esr.id));
+  const reworkInProgress = newestFirst(
+    reworkEsrs.filter(esr => !inboxIds.has(esr.id)),
+    esr => esr.reworkDetails?.assessedAt || esr.reworkDetails?.requestReceivedAt || esr.createdAt,
+  );
+  const readyCount = state ? new Set(getWorkItemsByStage(state, 'VA Delivery & Review').map(item => item.esrId)).size : 0;
+  const caseRow = (id: string, esrId: string, kind: string, queueAt = '') => {
     const esr = state?.esrsById[esrId];
-    const vet = esr ? state?.veteransById[esr.veteranId] : undefined;
-    const baseRef = vet?.claimIdentifier || esr?.practiceScenario?.requestReference || esr?.sourceReference || esrId;
-    const reference = esr?.esrType === 'rework' ? `${baseRef} · Rework #${esr.reworkDetails?.reworkSequence ?? 1}` : baseRef;
-    return { id, title: vet?.displayName || esrId, reference, kind };
+    const identity = caseIdentity(state, esrId);
+    return { id, title: identity.name, initials: identity.initials, reference: identity.reference, kind, queueAt: queueAt || esr?.createdAt || '' };
   };
   const sectionNames = { ready: 'Ready for Delivery', submitted: 'Submitted Results', inbox: 'VA Rework Inbox',
     'in-progress': 'Rework in Progress', reconcile: 'Completed, Analytics & Reconciliation' };
+  const sections: { id: Stage6Section; icon: typeof Send; count: number }[] = [
+    { id: 'ready', icon: Send, count: readyCount },
+    { id: 'submitted', icon: CheckCircle2, count: submittedPackages.length },
+    { id: 'inbox', icon: Inbox, count: inbox.length },
+    { id: 'in-progress', icon: RefreshCw, count: reworkInProgress.length },
+    { id: 'reconcile', icon: BarChart3, count: completedEsrs.length + analyticsList.length },
+  ];
   const rows = section === 'submitted' ? submittedPackages.map(p => {
     const count = p.submissions?.length ?? 0;
     return caseRow(p.id, p.esrId, `Package · ${count} submission${count === 1 ? '' : 's'}`);
@@ -616,21 +647,26 @@ export function DeliveryPage(props: StageProps) {
     : section === 'reconcile' ? [
       ...completedEsrs.map(e => caseRow('case-' + e.id, e.id, 'Completed ESR')),
       ...analyticsList.map(a => caseRow('analytics-' + a.id, a.esrId, 'Root-cause review')),
-    ] : (section === 'inbox' ? inbox : reworkEsrs).map(e => caseRow(e.id, e.id, labelFor(e.reworkDetails?.reworkRoute ?? 'pending-assessment')));
+    ] : (section === 'inbox' ? inbox : reworkInProgress).map(e => caseRow(e.id, e.id, labelFor(e.reworkDetails?.reworkRoute ?? 'pending-assessment')));
   const active = rows.find(row => row.id === selected[section]) ?? rows[0];
 
   return (
     <div className="delivery-hub">
-      <nav className="delivery-section-buttons" aria-label="Stage 6 delivery hub">
-        <button type="button" aria-pressed={section === 'ready'} onClick={() => setSection('ready')}><Send size={15} /> Ready for Delivery</button>
-        <button type="button" aria-pressed={section === 'submitted'} onClick={() => setSection('submitted')}><CheckCircle2 size={15} /> Submitted Results ({submittedPackages.length})</button>
-        <button type="button" aria-pressed={section === 'inbox'} onClick={() => setSection('inbox')}><Inbox size={15} /> VA Rework Inbox ({inbox.length})</button>
-        <button type="button" aria-pressed={section === 'in-progress'} onClick={() => setSection('in-progress')}><RefreshCw size={15} /> Rework in Progress ({reworkEsrs.length})</button>
-        <button type="button" aria-pressed={section === 'reconcile'} onClick={() => setSection('reconcile')}><BarChart3 size={15} /> Completed, Analytics &amp; Reconciliation ({completedEsrs.length})</button>
-      </nav>
+      <div className="intake-page delivery-hub-heading">
+        <StageHeading stage="VA Delivery & Review" description="Prepare results, track submissions, and reconcile rework." />
+        <nav className="delivery-section-buttons delivery-hub-nav" aria-label="Delivery sections">
+          {sections.map(({ id, icon: Icon, count }) => (
+            <button key={id} type="button" aria-pressed={section === id} onClick={() => setSection(id)}>
+              <Icon size={16} aria-hidden="true" />
+              <span>{sectionNames[id]}</span>
+              <span className="delivery-section-count" aria-label={`${count} items`}>{count}</span>
+            </button>
+          ))}
+        </nav>
+      </div>
 
       {section === 'ready' && (
-        <StageWorkbench {...props} stage="VA Delivery & Review" title="Delivery queue" description="Upload versioned documents, transmit contention-level RAPs, assess VA Rework ESRs, and reconcile each contention before ESR closure."
+        <StageWorkbench {...props} stage="VA Delivery & Review" title="Delivery queue" showHeading={false}
           handoff={notice && (notice.stage ? <StageHandoff stage={notice.stage} esrId={notice.esrId} onNavigate={(stage, esrId) => props.onNavigate(stage, esrId, notice.entityId)}>Rework routed to {notice.stage}</StageHandoff> :
             <p className="triage-success" role="status">ESR closed · {notice.esrId}</p>)}
           render={(detail: DeliveryDetail) => <PackagePanel detail={detail} onClosed={() => setNotice({ esrId: detail.pack.esrId })}
@@ -638,7 +674,6 @@ export function DeliveryPage(props: StageProps) {
       )}
 
       {section !== 'ready' && <div className="intake-page operations-page queue-workbench delivery-section">
-        <StageHeading stage="VA Delivery & Review" description={sectionNames[section]} />
         <div className="intake-board">
           <aside className="intake-queue-card" aria-label={sectionNames[section]}>
             <div className="intake-queue-heading"><h2>{section === 'reconcile' ? 'Reconciliation queue' : sectionNames[section]}</h2><span>{rows.length} {rows.length === 1 ? 'item' : 'items'}</span></div>
@@ -653,7 +688,7 @@ export function DeliveryPage(props: StageProps) {
           </aside>
           <section className="intake-case-card triage-case-workspace queue-detail delivery-section-detail" tabIndex={0} aria-label={active?.title ?? 'Record details'}>
             {active ? (
-              <RecordHeader name={active.title} initials={active.title.split(/\s+/).slice(0, 2).map(word => word.charAt(0)).join('')}
+              <RecordHeader name={active.title} initials={active.initials}
                 metadata={active.reference} summary={active.kind} />
             ) : (
               <div className="stage-block"><p className="stage-muted">Select an item from the list to view details.</p></div>
@@ -667,7 +702,7 @@ export function DeliveryPage(props: StageProps) {
                 return (
                   <li key={pack.id}>
                     <div className="stage-card-header">
-                      <b>{pack.esrId} · Package {pack.id}</b>
+                      <span><b>{active?.title}</b><br /><small>{active?.reference} · Package {pack.id}</small></span>
                       <Status text={labelFor(esr?.esrCompletionStatus ?? pack.esrCompletionStatus ?? 'pending')} tone={esr?.esrCompletionStatus === 'completed' ? 'green' : 'slate'} />
                     </div>
                     {(pack.submissions ?? []).map(sub => (
@@ -700,27 +735,34 @@ export function DeliveryPage(props: StageProps) {
 
       {section === 'in-progress' && (
         <StageBlock title="Rework in Progress" description="Tracks linked Rework ESRs moving through clinical correction (Stage 4), QA validation (Stage 5), Stage 6 technical delivery, or deferred exam hold.">
-          {reworkEsrs.length === 0 ? <p className="stage-muted">No active linked Rework ESRs.</p> : (
+          {reworkInProgress.length === 0 ? <p className="stage-muted">No assessed rework is in progress.</p> : (
             <ul className="stage-records">
-              {reworkEsrs.filter(esr => esr.id === active?.id).map(esr => {
+              {reworkInProgress.filter(esr => esr.id === active?.id).map(esr => {
                 const rd = esr.reworkDetails;
                 const dbqs = Object.values(state?.dbqsById ?? {}).filter(d => d.esrId === esr.id);
-                const nextStage: StageKey = dbqs.some(d => ['ready-for-qa', 'in-qa'].includes(d.status))
-                  ? 'Internal QA'
-                  : dbqs.some(d => ['draft', 'in-progress', 'awaiting-clinician-review', 'correction-required'].includes(d.status))
-                    ? 'Clinical Evaluation'
-                    : 'VA Delivery & Review';
+                const exams = Object.values(state?.examinationsById ?? {}).filter(e => e.esrId === esr.id);
+                const isSched = (rd?.reworkRoute === 'additional-exam' || rd?.reworkRoute === 'additional-exam-deferred') || exams.some(e => ['awaiting-scheduling'].includes(e.status));
+                const isQa = dbqs.some(d => ['ready-for-qa', 'in-qa'].includes(d.status)) || Object.values(state?.qaReviewsById ?? {}).some(r => r.esrId === esr.id && ['queued', 'in-review'].includes(r.status));
+                const isClin = dbqs.some(d => ['draft', 'in-progress', 'awaiting-clinician-review', 'correction-required'].includes(d.status));
+                const nextStage: StageKey = isSched
+                  ? 'Scheduling'
+                  : isQa
+                    ? 'Internal QA'
+                    : isClin
+                      ? 'Clinical Evaluation'
+                      : 'VA Delivery & Review';
                 const targetLabel = rd?.reworkRoute === 'pending-clarification' ? 'VA Rework Inbox' : nextStage;
                 return (
                   <li key={esr.id}>
                     <div className="stage-card-header">
-                      <b>{esr.id} (Original: {esr.linkedOriginalEsrId})</b>
+                      <span><b>{active?.title}</b><br /><small>{active?.reference}</small></span>
                       <Status text={labelFor(rd?.reworkRoute ?? 'pending-assessment')} tone={rd?.reworkRoute === 'additional-exam-deferred' ? 'amber' : 'slate'} />
                     </div>
                     <p>{rd?.vaSpecialInstructions}</p>
                     <p className="stage-muted" style={{ fontSize: 12 }}>
                       Route: {labelFor(rd?.reworkRoute ?? 'pending-assessment')} · Active stage: {nextStage} · DBQs: {dbqs.length}
                     </p>
+                    <ECRTracker esrId={esr.id} />
                     <StageActions>
                       <button
                         type="button"
@@ -750,6 +792,7 @@ export function DeliveryPage(props: StageProps) {
         </StageBlock>
       )}
 
+
       {section === 'reconcile' && (
         <div>
           {active?.id.startsWith('analytics-') && <StageBlock title={`Rework Root-Cause Analytics (${analyticsList.length})`} description="Structured deficiency tracking for quality improvement. Advisory AI suggestions never modify VA rules or system prompts.">
@@ -759,7 +802,7 @@ export function DeliveryPage(props: StageProps) {
                 {analyticsList.filter(rec => active?.id === `analytics-${rec.id}`).map(rec => (
                   <li key={rec.id}>
                     <div className="stage-card-header">
-                      <b>{rec.esrId} · Original {rec.originalEsrId}</b>
+                      <span><b>{active?.title}</b><br /><small>{active?.reference}</small></span>
                       <Status text={labelFor(rec.resolutionOutcome)} tone={rec.resolutionOutcome === 'resolved-accepted' ? 'green' : 'amber'} />
                     </div>
                     <p>{rec.vaReworkReason}</p>
@@ -767,7 +810,7 @@ export function DeliveryPage(props: StageProps) {
                       DBQs: {rec.dbqFormTypes.join(', ') || 'Unspecified'} · Deficiency: {labelFor(rec.deficiencyCategory)} · Origin Stage: {rec.responsibleStage} · Corrective Action: {rec.correctiveAction}
                     </p>
                     {rec.resolutionOutcome === 'pending' && (
-                      <StageActions>
+                    <StageActions>
                         <button type="button" className="intake-secondary" disabled={pending} onClick={() => void execute(() => updateReworkRootCause(rec.id, { resolutionOutcome: 'resolved-accepted' }))}>
                           Mark Resolution Verified
                         </button>
@@ -787,7 +830,7 @@ export function DeliveryPage(props: StageProps) {
                   return (
                     <li key={esr.id}>
                       <div className="stage-card-header">
-                        <b>{esr.id}{esr.esrType === 'rework' ? ` (Rework of ${esr.linkedOriginalEsrId})` : ''}</b>
+                        <span><b>{active?.title}</b><br /><small>{active?.reference}</small></span>
                         <Status text={labelFor(esr.workflowDisposition ?? (state ? computeEsrCompletionStatus(state, esr.id) : 'completed'))} tone="green" />
                       </div>
                       <p className="stage-muted" style={{ fontSize: 12 }}>

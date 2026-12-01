@@ -7,14 +7,18 @@ from pathlib import PurePosixPath
 from uuid import UUID, uuid4
 from xml.etree import ElementTree
 
-from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.models import OutboxJob
+from app.security.documents.policy import MAX_XML_BYTES, parse_xml
+from app.security.errors import PublicError
 from app.services.intake_store import add_case, record, refresh_intake_work, timestamp
-from app.services.reference_store import EXCHANGE_ROOT, EXCHANGE_SCHEMA, reference_bytes, reference_paths
+from app.services.reference_store import (
+    EXCHANGE_ROOT,
+    EXCHANGE_SCHEMA,
+    reference_bytes,
+    reference_paths,
+)
 
-MAX_XML_BYTES = 2 * 1024 * 1024
 DOCUMENT_REFERENCE_VERSION = 2
 
 @dataclass(frozen=True)
@@ -97,15 +101,22 @@ def exam_management_namespace() -> str:
 def exchange_xml(content: bytes, max_bytes: int = MAX_XML_BYTES) -> ElementTree.Element:
     if not content or len(content) > max_bytes:
         raise ValueError
-    xml = content.decode("utf-8-sig")
-    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", xml, re.IGNORECASE):
-        raise ValueError
-    return ElementTree.fromstring(xml)
+    return parse_xml(content)
 
 def parse_exam_request(content: bytes) -> ExamRequest:
     try:
         root = exchange_xml(content)
         tag_name = root.tag.rsplit("}", 1)[-1]
+        namespace = root.tag[1:].partition("}")[0] if root.tag.startswith("{") else ""
+        if namespace and namespace != exam_management_namespace():
+            raise ValueError
+        if any(root.get(key) not in {None, "4.7"} for key in ("schemaVersion", "exchangeVersion")):
+            raise ValueError
+        if any(
+            element.tag.startswith("{") and element.tag[1:].partition("}")[0] != namespace
+            for element in root.iter()
+        ):
+            raise ValueError
         
         # Format 1: Full Notification envelope
         if tag_name == "ExamManagementEventNotification":
@@ -154,10 +165,10 @@ def parse_exam_request(content: bytes) -> ExamRequest:
                 try:
                     key = str(UUID(item.attrib["examRelatedContentionUuid"]))
                 except (KeyError, ValueError) as exc:
-                    raise HTTPException(422, "Each active contention needs a valid request identifier.") from exc
+                    raise PublicError(422, "Each active contention needs a valid request identifier.") from exc
                 title = clean(item.findtext("{*}ContentionName"), 120)
                 if key in seen or not title:
-                    raise HTTPException(422, "Each active contention needs a unique identifier and a title.")
+                    raise PublicError(422, "Each active contention needs a unique identifier and a title.")
                 seen.add(key)
                 classification = item.find("{*}Classification")
                 forms = tuple(dict.fromkeys(
@@ -166,7 +177,7 @@ def parse_exam_request(content: bytes) -> ExamRequest:
                 contentions.append(ContentionRequest(key, title, clean(classification.get("name") if classification is not None else None, 120), forms))
             
             if not 1 <= len(contentions) <= 100:
-                raise HTTPException(422, "The request must contain between 1 and 100 active contentions.")
+                raise PublicError(422, "The request must contain between 1 and 100 active contentions.")
             
             return ExamRequest(
                 reference,
@@ -233,6 +244,8 @@ def parse_exam_request(content: bytes) -> ExamRequest:
                 title = clean(item.findtext("{*}ContentionName") or item.findtext("{*}Name"), 120)
                 if not title:
                     continue
+                if not key or key in seen or len(contentions) >= 100:
+                    raise ValueError
                 seen.add(key)
                 classification = clean(item.findtext("{*}Classification") or "Direct Service Connection", 120)
                 
@@ -271,15 +284,15 @@ def parse_exam_request(content: bytes) -> ExamRequest:
             raise ValueError(f"Unrecognized XML root tag: {tag_name}")
 
     except (ElementTree.ParseError, ValueError, KeyError) as exc:
-        raise HTTPException(422, "Choose a UTF-8 Exam Management 4.7 examination request XML file.") from exc
+        raise PublicError(422, "Choose a UTF-8 Exam Management 4.7 examination request XML file.") from exc
 
-def import_exam_request(db: Session, state: dict, request: ExamRequest, original: bytes,
+def import_exam_request(state: dict, request: ExamRequest, original: bytes,
                         filename: str, actor: str) -> tuple[dict, bool]:
     digest = sha256(original).hexdigest()
     for existing in state["esrsById"].values():
         if existing.get("examManagement", {}).get("esrId") == request.reference:
             if existing["examManagement"]["sourceHash"] != digest:
-                raise HTTPException(409, "This ESR already exists with a different source payload.")
+                raise PublicError(409, "This ESR already exists with a different source payload.")
             return existing, False
 
     now = timestamp()
@@ -334,8 +347,6 @@ def import_exam_request(db: Session, state: dict, request: ExamRequest, original
     }
     esr["evidenceDocumentIds"] = [doc_id]
     esr["intakeStatus"] = "requires-attention"
-    db.add(OutboxJob(id=archive_id, task_name="intake.archive_exam_request", status="completed",
-                     payload={"documentId": doc_id, "filename": filename, "xml": original.decode("utf-8-sig")}))
     refresh_intake_work(state, esr["id"], now)
     return esr, True
 

@@ -1,6 +1,6 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { AppointmentLogistics, Communication, DiagnosticReportedFlag, DocumentReviewDecision, EntityId, FieldValues, Modality, SimulatedDeliveryResponse, StageKey, TriagePlan } from '../domain/model';
-import { generateStageReview, intakeRequest, loadRuntime, loadWorkItem, loadWorkspace, receiveIntakeSample, receiveIntakeXml, requestIntakeDocumentReview, sendWorkspaceCommand, triggerQAAudit, triggerTriagePrepare, uploadClinicalDBQ, uploadClinicalDiagnostic, validateAndDraftClinical, WorkspaceApiError, type AIStageReview, type WorkspacePayload, type WorkspaceRuntime } from '../data/repositories/workspaceApi';
+import { generateStageReview, intakeRequest, invalidatePrivateRequests, loadCurrentIdentity, loadRuntime, loadWorkItem, loadWorkspace, onSessionEnded, receiveIntakeSample, receiveIntakeXml, recordSessionActivity, requestIntakeDocumentReview, sendWorkspaceCommand, triggerQAAudit, triggerTriagePrepare, uploadClinicalDBQ, uploadClinicalDiagnostic, validateAndDraftClinical, WorkspaceApiError, type AIStageReview, type WorkspaceIdentity, type WorkspacePayload, type WorkspaceRuntime } from '../data/repositories/workspaceApi';
 
 export type CommandResult = { ok: true; message: string; value?: unknown } | { ok: false; message: string };
 export type TriageActionKind = 'draft' | 'approve' | 'clarification' | 'resume' | 'authorizeAce';
@@ -9,7 +9,9 @@ type WorkspaceContextValue = {
   state: WorkspacePayload | undefined;
   loading: boolean;
   storageError: string;
+  sessionExpired: boolean;
   runtime: WorkspaceRuntime | undefined;
+  identity: WorkspaceIdentity | undefined;
   receiveIntakeExample: (scenario: string) => Promise<string>;
   importIntakeDocument: (body: FormData, esrId?: string, examManagementRequest?: boolean) => Promise<string>;
   retryIntakeDocument: (esrId: string, documentId: string) => Promise<CommandResult>;
@@ -72,7 +74,7 @@ type WorkspaceContextValue = {
   uploadContentionDocuments: (packageId: EntityId, contentionIds: EntityId[], simulateFail?: boolean) => Promise<CommandResult>;
   sendContentionRap: (packageId: EntityId, contentionIds: EntityId[], simulateFail?: boolean) => Promise<CommandResult>;
   createLinkedReworkESR: (input: { originalEsrId: EntityId; affectedContentionIds: EntityId[]; reworkCategory: 'insufficient' | 'clarification' | 'both'; vaSpecialInstructions: string; previousPackageId?: EntityId; reworkRequestKey?: string }) => Promise<CommandResult>;
-  assessReworkESR: (reworkEsrId: EntityId, decision: { route: 'report-correction' | 'additional-exam-deferred' | 'technical-delivery-issue' | 'pending-clarification'; assessmentNote: string; deficiencyCategory?: string; responsibleStage?: string; correctiveAction?: string; clarificationRequestNote?: string }) => Promise<CommandResult>;
+  assessReworkESR: (reworkEsrId: EntityId, decision: { route: 'report-correction' | 'additional-exam' | 'additional-exam-deferred' | 'technical-delivery-issue' | 'pending-clarification'; assessmentNote: string; deficiencyCategory?: string; responsibleStage?: string; correctiveAction?: string; clarificationRequestNote?: string }) => Promise<CommandResult>;
   updateReworkRootCause: (analyticsId: EntityId, patch: { deficiencyCategory?: string; responsibleStage?: string; correctiveAction?: string; resolutionOutcome?: string }) => Promise<CommandResult>;
   closeESR: (id: EntityId, note: string) => Promise<CommandResult>;
 };
@@ -80,15 +82,19 @@ type WorkspaceContextValue = {
 const WorkspaceContext = createContext<WorkspaceContextValue | undefined>(undefined);
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<WorkspacePayload>();
+  const [privacyRevision, setPrivacyRevision] = useState(0);
   const [runtime, setRuntime] = useState<WorkspaceRuntime>();
+  const [identity, setIdentity] = useState<WorkspaceIdentity>();
   const [loading, setLoading] = useState(true);
   const [storageError, setStorageError] = useState('');
+  const [sessionExpired, setSessionExpired] = useState(false);
   const [savingIntakeEsrs, setSavingIntakeEsrs] = useState<Record<string, boolean>>({});
   const [busyTriageByContention, setBusyTriageByContention] = useState<Record<string, TriageActionKind>>({});
   const [triageDraftEdits, setTriageDraftEdits] = useState<Record<string, TriagePlan>>({});
   const stateRef = useRef<WorkspacePayload | undefined>(undefined);
   const savingIntakeRef = useRef<Set<string>>(new Set());
   const busyTriageRef = useRef<Set<string>>(new Set());
+  const triageApprovalInFlightRef = useRef(false);
   const pollInFlightRef = useRef(false);
   const inFlightCommandsRef = useRef(0);
   const sessionVersion = useRef(0);
@@ -96,6 +102,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const acceptState = useCallback((incoming: WorkspacePayload, version: number) => {
     if (version !== sessionVersion.current || incoming.revision < (stateRef.current?.revision ?? -1)) return;
+    const current = stateRef.current;
+    const removedCase = Object.keys(current?.esrsById ?? {}).some(id => !incoming.esrsById?.[id]);
+    const unavailableEvidence = Object.entries(current?.evidenceDocumentsById ?? {}).some(([id, record]) => {
+      const next = incoming.evidenceDocumentsById?.[id];
+      return !next || (record.security?.status !== 'unavailable' && next.security?.status === 'unavailable');
+    });
+    if (removedCase || unavailableEvidence) {
+      invalidatePrivateRequests();
+      setTriageDraftEdits({});
+      setPrivacyRevision(revision => revision + 1);
+    }
     stateRef.current = incoming;
     setState(incoming);
   }, []);
@@ -108,6 +125,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       if (!active) return;
       mode = settings.mode;
       setRuntime(settings);
+      if (settings.mode === 'dev' && settings.authRequired) {
+        const verifiedIdentity = await loadCurrentIdentity();
+        if (!active || version !== sessionVersion.current) return;
+        setIdentity(verifiedIdentity);
+        if (verifiedIdentity.role === 'admin') return;
+      }
       const workspace = await loadWorkspace();
       if (active) acceptState(workspace, version);
     }).catch((error: unknown) => {
@@ -120,20 +143,55 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, [acceptState]);
 
   const workspaceLoaded = Boolean(state);
+  useEffect(() => onSessionEnded(reason => {
+    invalidatePrivateRequests();
+    sessionVersion.current += 1;
+    stateRef.current = undefined;
+    setIdentity(undefined);
+    savingIntakeRef.current.clear();
+    busyTriageRef.current.clear();
+    triageApprovalInFlightRef.current = false;
+    setSavingIntakeEsrs({});
+    setBusyTriageByContention({});
+    setTriageDraftEdits({});
+    setState(undefined);
+    setSessionExpired(reason === 'expired');
+  }), []);
+
+  useEffect(() => {
+    if (!workspaceLoaded || runtime?.mode !== 'dev') return;
+    const controller = new AbortController();
+    const interval = (runtime.authSessionActivityIntervalSeconds ?? 60) * 1000;
+    let nextActivity = 0;
+    let pending = false;
+    function markActivity(event: Event) {
+      const now = performance.now();
+      if (!stateRef.current || !event.isTrusted || document.visibilityState !== 'visible' || pending || now < nextActivity) return;
+      pending = true;
+      nextActivity = now + interval;
+      void recordSessionActivity(controller.signal).catch(() => {
+        nextActivity = now + 5000;
+      }).finally(() => { pending = false; });
+    }
+    document.addEventListener('pointerdown', markActivity);
+    document.addEventListener('keydown', markActivity);
+    return () => {
+      controller.abort();
+      document.removeEventListener('pointerdown', markActivity);
+      document.removeEventListener('keydown', markActivity);
+    };
+  }, [runtime, workspaceLoaded]);
+
   useEffect(() => {
     if (!workspaceLoaded) return;
     const version = sessionVersion.current;
     const timer = window.setInterval(async () => {
-      if (document.visibilityState !== 'visible' || pollInFlightRef.current || inFlightCommandsRef.current > 0) return;
+      if (!stateRef.current || document.visibilityState !== 'visible' || pollInFlightRef.current || inFlightCommandsRef.current > 0) return;
       pollInFlightRef.current = true;
       try {
         acceptState(await loadWorkspace(), version);
-      } catch (error) {
-        if (error instanceof WorkspaceApiError && error.status === 401 && version === sessionVersion.current) {
-          sessionVersion.current += 1;
-          stateRef.current = undefined;
-          setState(undefined);
-        }
+      } catch {
+        // Session failures are handled by the shared API listener. A transient poll failure keeps the current view.
       } finally {
         pollInFlightRef.current = false;
       }
@@ -166,6 +224,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         if (error instanceof WorkspaceApiError && error.status === 409) {
           try {
             const fresh = await loadWorkspace();
+            if (version !== sessionVersion.current) return { ok: false, message: 'Sign in to continue.' };
             acceptState(fresh, version);
             const retried = await sendWorkspaceCommand(action, args, fresh.revision);
             acceptState(retried.state, version);
@@ -209,6 +268,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     if (busyTriageRef.current.has(contentionId)) {
       return { ok: false, message: 'An examination plan update is already saving for this contention.' };
     }
+    if (kind === 'approve' && triageApprovalInFlightRef.current) {
+      return { ok: false, message: 'Another examination plan is still being approved. Wait for it to finish, then approve this condition.' };
+    }
+    if (kind === 'approve') triageApprovalInFlightRef.current = true;
     busyTriageRef.current.add(contentionId);
     setBusyTriageByContention(prev => ({ ...prev, [contentionId]: kind }));
     try {
@@ -219,6 +282,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       return result;
     } finally {
       busyTriageRef.current.delete(contentionId);
+      if (kind === 'approve') triageApprovalInFlightRef.current = false;
       setBusyTriageByContention(prev => {
         if (!(contentionId in prev)) return prev;
         const next = { ...prev };
@@ -336,7 +400,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<WorkspaceContextValue>(() => {
     return {
-      state, loading, storageError, runtime, importIntakeDocument, retryIntakeDocument, receiveIntakeExample,
+      state, loading, storageError, sessionExpired, runtime, identity, importIntakeDocument, retryIntakeDocument, receiveIntakeExample,
       reviewIntakeException: (id, disposition, resolution) => run('reviewIntakeException', [id, disposition, resolution], disposition === 'excluded' ? 'Duplicate document excluded from evidence.' : disposition === 'resolved' ? 'Intake exception disposition saved.' : 'Intake escalation recorded.'),
       recordIntakeReceipt: (id, receiptReference) => run('recordIntakeReceipt', [id, receiptReference], 'ESR receipt and acknowledgement recorded.'),
       completeDocumentProcessing: (esrId) => run('completeDocumentProcessing', [esrId], 'Document processing state saved.'),
@@ -400,9 +464,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       updateReworkRootCause: (analyticsId, patch) => run('updateReworkRootCause', [analyticsId, patch], 'Rework root-cause analysis updated.'),
       closeESR: (id, note) => run('closeESR', [id, note], 'ESR closure recorded.'),
     };
-  }, [state, loading, storageError, runtime, savingIntakeEsrs, busyTriageByContention, triageDraftEdits, setTriageDraftEdit, clearTriageDraftEdit, importIntakeDocument, retryIntakeDocument, receiveIntakeExample, reviewIntakeDocuments, prepareTriageDossier, uploadDBQDocument, uploadDiagnosticDocument, validateAndDraftDBQ, runQAAudit, validateIntake, getWorkItem, run, runTriageAction]);
+  }, [state, loading, storageError, sessionExpired, runtime, identity, savingIntakeEsrs, busyTriageByContention, triageDraftEdits, setTriageDraftEdit, clearTriageDraftEdit, importIntakeDocument, retryIntakeDocument, receiveIntakeExample, reviewIntakeDocuments, prepareTriageDossier, uploadDBQDocument, uploadDiagnosticDocument, validateAndDraftDBQ, runQAAudit, validateIntake, getWorkItem, run, runTriageAction]);
 
-  return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;
+  return <WorkspaceContext.Provider value={value}><Fragment key={privacyRevision}>{children}</Fragment></WorkspaceContext.Provider>;
 }
 
 export function useWorkspace() {

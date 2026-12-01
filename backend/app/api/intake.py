@@ -1,30 +1,57 @@
 import hashlib
-import io
 import re
-import zipfile
-from pathlib import PurePath
+from datetime import datetime
 from typing import Annotated, Literal
+from urllib.parse import quote
 from uuid import uuid4
 
-import pymupdf
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, UploadFile
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.responses import Response
 
+from app.agents.intake.parser import (
+    import_exam_request,
+    parse_exam_request,
+    read_bundled_request,
+    scenario_files,
+)
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import CurrentUser, get_current_user
-from app.models import OutboxJob
-from app.services.intake_processing import MAX_FILE_BYTES
+from app.core.security import has_permission
+from app.models import (CaseAccessGrant, CaseOrganization, Organization, OutboxJob,
+                        StaffOrganizationMembership)
+from app.security.authorization import (
+    authorized_esr_ids,
+    project_workspace,
+    require_case_access,
+    revalidate_staff_access,
+)
+from app.security.documents.access import model_evidence_scope, verify_staff_evidence
+from app.security.documents.budget import document_budget, remaining_seconds
+from app.security.documents.policy import POLICY_VERSION
+from app.security.documents.binary import inspect_binary
+from app.security.documents.scanner import ScanStatus
+from app.security.documents.storage import (
+    InspectedDocument,
+    inspect_original,
+    old_job_contents,
+    store_original,
+    verified_original,
+)
+from app.security.documents.uploads import intake_uploads
+from app.security.errors import PublicError, SecurityRejection
+from app.security.privacy import PrivateJSONResponse, redact_text
+from app.services.intake_store import TASK_NAME, add_case, queue_document, record, save_state, timestamp, touch
 from app.services.intake_view import with_intake_views
-from app.services.intake_store import add_case, queue_document, record, save_state, timestamp, touch
 from app.services.scheduling import normalize_state_code
 from app.services.stage_ai import generate_stage_review, select_work, stage_sources
 from app.services.triage import with_triage_view
-from app.agents.intake.parser import MAX_XML_BYTES, import_exam_request, parse_exam_request, read_bundled_request, scenario_files
 from app.services.workspace_store import get_state, save_next_state
 
-router = APIRouter(prefix="/intake", tags=["Intake"])
+router = APIRouter(prefix="/intake", tags=["Intake"], default_response_class=PrivateJSONResponse)
 IntakeFile = Annotated[UploadFile, File()]
 
 
@@ -35,10 +62,48 @@ class DocumentReviewDecision(BaseModel):
 
 def intake_actor(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
     if settings.app_env != "dev":
-        raise HTTPException(404, "Intake actions are unavailable in this workspace.")
-    if user.role not in {"intake", "admin"}:
-        raise HTTPException(403, "This role cannot manage Intake records.")
+        raise PublicError(404, "Intake actions are unavailable in this workspace.")
+    if user.role != "staff" or not has_permission(user, "intake:receive"):
+        raise PublicError(403, "This role cannot manage Intake records.")
     return user
+
+
+def intake_case(db: Session, user: CurrentUser, esr_id: str, state: dict | None = None) -> None:
+    require_case_access(db, user, esr_id, state if state is not None else get_state(db, initialize=False))
+
+
+def intake_state_view(db: Session, user: CurrentUser, state: dict) -> dict:
+    return with_triage_view(with_intake_views(project_workspace(db, user, state)))
+
+
+def grant_creator_case_access(db: Session, user: CurrentUser, esr_id: str) -> None:
+    """A case creator receives one explicit assignment; this grants no other ESRs."""
+    if user.role != "staff" or not has_permission(user, "case:create"):
+        raise PublicError(403, "Case creation is not permitted for this account.")
+    org_id = "local-development"
+    if db.get(Organization, org_id) is None:
+        db.add(Organization(organization_id=org_id, name="Local Development Workspace"))
+        db.flush()
+    membership = db.scalar(select(StaffOrganizationMembership).where(
+        StaffOrganizationMembership.account_id == user.user_id,
+        StaffOrganizationMembership.organization_id == org_id,
+    ))
+    if membership is None:
+        db.add(StaffOrganizationMembership(account_id=user.user_id, organization_id=org_id))
+    elif not membership.active:
+        membership.active = True
+    if db.get(CaseOrganization, esr_id) is None:
+        db.add(CaseOrganization(esr_id=esr_id, organization_id=org_id, assigned_by=user.user_id))
+    grant = db.scalar(select(CaseAccessGrant).where(
+        CaseAccessGrant.account_id == user.user_id,
+        CaseAccessGrant.esr_id == esr_id,
+    ))
+    if grant is None:
+        db.add(CaseAccessGrant(account_id=user.user_id, esr_id=esr_id,
+                               organization_id=org_id, granted_by=user.user_id))
+    elif not grant.active:
+        grant.active = True
+    db.flush()
 
 
 def _save_intake_snapshot(db: Session, state: dict, now: str) -> None:
@@ -53,16 +118,26 @@ def _save_intake_snapshot(db: Session, state: dict, now: str) -> None:
 @router.post("/esrs/{esr_id}/document-review")
 def review_documents(esr_id: str, _user: CurrentUser = Depends(intake_actor),
                      db: Session = Depends(get_db)) -> dict:
-    if settings.intake_provider != "azure-openai":
-        raise HTTPException(503, "AI review is not enabled for this workspace.")
     state = get_state(db)
-    sources = stage_sources(state, select_work(state, "Intake", esr_id))
+    if not has_permission(_user, "document:review"):
+        raise PublicError(403, "Document review is not permitted for this account.")
+    intake_case(db, _user, esr_id, state)
+    if not has_permission(_user, "ai:review"):
+        raise PublicError(403, "AI review is not permitted for this account.")
+    if settings.intake_provider != "azure-openai":
+        raise PublicError(503, "AI review is not enabled for this workspace.")
+    verify_staff_evidence(db, _user, state, esr_id, disclosure=True)
+    scoped = project_workspace(db, _user, state, only_esr=esr_id)
+    sources = stage_sources(scoped, select_work(scoped, "Intake", esr_id))
     db.close()
-    review = generate_stage_review(state, "Intake", esr_id, document_checklist=True)
+    with model_evidence_scope(db, _user, state, esr_id):
+        review = generate_stage_review(scoped, "Intake", esr_id, document_checklist=True)
 
     state = get_state(db)
-    if sources != stage_sources(state, select_work(state, "Intake", esr_id)):
-        raise HTTPException(409, "The Intake records changed during this review. Run the review again.")
+    verify_staff_evidence(db, _user, state, esr_id, disclosure=True)
+    scoped = project_workspace(db, _user, state, only_esr=esr_id)
+    if sources != stage_sources(scoped, select_work(scoped, "Intake", esr_id)):
+        raise PublicError(409, "The Intake records changed during this review. Run the review again.")
     now = timestamp()
     key = f"document-review-{esr_id}"
     item = {**record(key, now), "esrId": esr_id, "entityId": esr_id, "stage": "Intake",
@@ -71,17 +146,20 @@ def review_documents(esr_id: str, _user: CurrentUser = Depends(intake_actor),
             "decision": "pending", "documentReview": {**review, "reviewId": str(uuid4()), "format": "checklist"}}
     state["aiInsightsById"][key] = item
     _save_intake_snapshot(db, state, now)
-    return {"state": with_triage_view(with_intake_views(state))}
+    return {"state": intake_state_view(db, _user, state)}
 
 
 @router.put("/esrs/{esr_id}/document-review/decision")
 def decide_document_review(esr_id: str, body: DocumentReviewDecision,
                            user: CurrentUser = Depends(intake_actor), db: Session = Depends(get_db)) -> dict:
+    if not has_permission(user, "document:review"):
+        raise PublicError(403, "Document review is not permitted for this account.")
     state = get_state(db)
+    intake_case(db, user, esr_id, state)
     select_work(state, "Intake", esr_id)
     item = state["aiInsightsById"].get(f"document-review-{esr_id}")
     if not item or item.get("documentReview", {}).get("reviewId") != body.reviewId:
-        raise HTTPException(409, "This review has been replaced. Open the current review to record a decision.")
+        raise PublicError(409, "This review has been replaced. Open the current review to record a decision.")
     if item["decision"] != body.decision:
         now = timestamp()
         touch(item, now, decision=body.decision, decidedBy=user.user_id, decidedAt=now)
@@ -92,83 +170,17 @@ def decide_document_review(esr_id: str, body: DocumentReviewDecision,
             "action": "assistance-disposition-recorded", "entityType": "esr", "rationale": summary,
         }
         _save_intake_snapshot(db, state, now)
-    return {"state": with_triage_view(with_intake_views(state))}
-
-
-def unpack_upload_files(file: UploadFile | None, files: list[UploadFile] | None, synthetic: bool = True) -> list[tuple[str, bytes]]:
-    seen_names = set()
-    raw_uploads: list[UploadFile] = []
-
-    # Include files from 'files' list first, deduplicating by filename
-    for f in (files or []):
-        if f and f.filename:
-            fn = PurePath(f.filename.replace("\\", "/")).name
-            if fn not in seen_names:
-                seen_names.add(fn)
-                raw_uploads.append(f)
-
-    # Include primary 'file' only if not already present in raw_uploads
-    if file and file.filename:
-        fn = PurePath(file.filename.replace("\\", "/")).name
-        if fn not in seen_names:
-            seen_names.add(fn)
-            raw_uploads.insert(0, file)
-
-    extracted: list[tuple[str, bytes]] = []
-    ALLOWED_EXTS = {".pdf", ".xml", ".txt", ".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".tif"}
-
-    for upload in raw_uploads:
-        fname = PurePath((upload.filename or "").replace("\\", "/")).name
-        content = upload.file.read()
-        if not content:
-            continue
-
-        # Detect ZIP archives (direct .zip or PK header)
-        if fname.lower().endswith(".zip") or (len(content) > 4 and content[:4] == b"PK\x03\x04"):
-            try:
-                with zipfile.ZipFile(io.BytesIO(content)) as zf:
-                    for zip_info in zf.infolist():
-                        if zip_info.is_dir():
-                            continue
-                        sub_name = PurePath(zip_info.filename.replace("\\", "/")).name
-                        if sub_name.startswith((".", "_")) or "__MACOSX" in zip_info.filename:
-                            continue
-                        sub_ext = PurePath(sub_name).suffix.lower()
-                        if sub_ext in ALLOWED_EXTS:
-                            sub_content = zf.read(zip_info)
-                            if sub_content:
-                                extracted.append((sub_name, sub_content))
-            except Exception as e:
-                raise HTTPException(422, f"Could not read ZIP archive '{fname}': {e}")
-        else:
-            ext = PurePath(fname).suffix.lower()
-            if ext in ALLOWED_EXTS:
-                extracted.append((fname, content))
-
-    return extracted
-
-
-def uploaded_document(file: UploadFile, synthetic: bool) -> tuple[str, bytes]:
-    if not synthetic:
-        raise HTTPException(422, "Confirm that the document contains no real claimant records.")
-    filename = PurePath((file.filename or "").replace("\\", "/")).name
-    valid_exts = (".pdf", ".txt", ".xml", ".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".tif", ".zip")
-    if len(filename) > 150 or not filename.lower().endswith(valid_exts):
-        raise HTTPException(422, "Choose a supported document format (PDF, TXT, XML, Image, or ZIP) under 150 characters.")
-    content = file.file.read(MAX_FILE_BYTES * 5)
-    if not content:
-        raise HTTPException(422, "The source file must be nonempty.")
-    return filename, content
+    return {"state": intake_state_view(db, user, state)}
 
 
 def open_case(state: dict, esr_id: str) -> dict:
     esr = state["esrsById"].get(esr_id)
     if not esr:
-        raise HTTPException(404, "ESR not found.")
+        raise PublicError(404, "ESR not found.")
     if esr.get("workflowClosedAt") or esr["intakeStatus"] in {"ready-for-triage", "completed"}:
-        raise HTTPException(409, "This ESR has already left Intake.")
+        raise PublicError(409, "This ESR has already left Intake.")
     if not esr.get("aepRecordedAt"):
-        raise HTTPException(409, "Record the acknowledgement before uploading files.")
+        raise PublicError(409, "Record the acknowledgement before uploading files.")
     return esr
 
 
@@ -247,7 +259,7 @@ def extract_metadata_from_extracted_files(extracted: list[tuple[str, bytes]]) ->
     # 1. First check for XML
     xml_items = [(fn, ct) for fn, ct in extracted if fn.lower().endswith(".xml")]
     if len(xml_items) > 1:
-        raise HTTPException(422, "Choose one exam request XML per case. Attach additional XML documents separately.")
+        raise PublicError(422, "Choose one exam request XML per case. Attach additional XML documents separately.")
     xml_item = next(iter(xml_items), None)
     if xml_item:
         parsed = parse_exam_request(xml_item[1])
@@ -285,17 +297,16 @@ def extract_metadata_from_extracted_files(extracted: list[tuple[str, bytes]]) ->
     for fn, ct in extracted:
         lower_fn = fn.lower()
         if lower_fn.endswith(".pdf"):
-            try:
-                doc = pymupdf.open(stream=ct, filetype="pdf")
-                total_pages += len(doc)
-                if len(all_text_blocks) < 6:
-                    pdf_text = "\n".join(doc[p].get_text() for p in range(min(3, len(doc))))
-                    all_text_blocks.append((fn, pdf_text))
-                    # Check specifically for instructions document
-                    if "instruction" in lower_fn or "va special examination instructions" in pdf_text.lower():
-                        instructions_found = pdf_text
-            except Exception:
-                total_pages += 1
+            preview = inspect_binary(
+                ".pdf", ct, action="preview" if len(all_text_blocks) < 6 else "inspect",
+                display_name=fn,
+            )
+            total_pages += preview["pageCount"]
+            if "text" in preview:
+                pdf_text = preview["text"]
+                all_text_blocks.append((fn, pdf_text))
+                if "instruction" in lower_fn or "va special examination instructions" in pdf_text.lower():
+                    instructions_found = pdf_text
         elif lower_fn.endswith(".txt"):
             try:
                 txt = ct.decode("utf-8", errors="ignore")
@@ -401,6 +412,7 @@ def extract_metadata_from_extracted_files(extracted: list[tuple[str, bytes]]) ->
 
 
 @router.post("/esrs/inspect")
+@document_budget()
 def inspect_esr(
     file: UploadFile = File(None),
     files: list[UploadFile] = File(None),
@@ -411,20 +423,22 @@ def inspect_esr(
     _user: CurrentUser = Depends(intake_actor),
     db: Session = Depends(get_db),
 ) -> dict:
-    state = get_state(db)
+    state = get_state(db, initialize=False)
+    visible_esrs = authorized_esr_ids(db, _user, state)
 
     # 1. Bundled scenario inspection
     if scenario_id:
         scenario = scenario_files().get(scenario_id)
         if not scenario:
-            raise HTTPException(404, "This example request is unavailable.")
+            raise PublicError(404, "This example request is unavailable.")
         _, path = scenario
         loaded = read_bundled_request(path)
         if not loaded:
-            raise HTTPException(503, "This example request could not be read.")
+            raise PublicError(503, "This example request could not be read.")
         parsed, content = loaded
         existing = next((esr for esr in state["esrsById"].values()
-                         if esr.get("examManagement", {}).get("esrId") == parsed.reference), None)
+                         if esr.get("id") in visible_esrs
+                         and esr.get("examManagement", {}).get("esrId") == parsed.reference), None)
         return {
             "claimantName": parsed.claimant or "",
             "esrReference": parsed.reference,
@@ -447,12 +461,13 @@ def inspect_esr(
         }
 
     # 2. Uploaded files inspection (handles folder archive or multiple files)
-    extracted = unpack_upload_files(file, files, synthetic)
+    extracted = [(doc.filename, doc.content) for doc in intake_uploads(file, files, synthetic=synthetic)]
     if not extracted:
-        raise HTTPException(422, "Select at least one document, folder, or choose a bundled request.")
+        raise PublicError(422, "Select at least one document, folder, or choose a bundled request.")
 
     total_size = sum(len(ct) for _, ct in extracted)
     metadata = extract_metadata_from_extracted_files(extracted)
+    remaining_seconds(60)
 
     claimant_display = (name.strip() if name and name.strip() else metadata["claimantName"])
     if contentions and contentions.strip():
@@ -463,7 +478,8 @@ def inspect_esr(
     dup_doc = None
     for fn, ct in extracted:
         fh = hashlib.sha256(ct).hexdigest()
-        existing = next((doc for doc in state.get("evidenceDocumentsById", {}).values() if doc.get("sourceHash") == fh), None)
+        existing = next((doc for doc in state.get("evidenceDocumentsById", {}).values()
+                         if doc.get("esrId") in visible_esrs and doc.get("sourceHash") == fh), None)
         if existing:
             dup_doc = existing
             break
@@ -471,6 +487,8 @@ def inspect_esr(
     existing_claimant_esr = None
     if claimant_display:
         for esr in state.get("esrsById", {}).values():
+            if esr.get("id") not in visible_esrs:
+                continue
             vet = state.get("veteransById", {}).get(esr.get("veteranId"), {})
             if vet.get("displayName", "").casefold() == claimant_display.casefold():
                 existing_claimant_esr = esr["id"]
@@ -504,6 +522,7 @@ def inspect_esr(
 
 
 @router.post("/esrs", status_code=202)
+@document_budget()
 def create_esr(
     file: UploadFile = File(None),
     files: list[UploadFile] = File(None),
@@ -520,13 +539,19 @@ def create_esr(
     user: CurrentUser = Depends(intake_actor),
     db: Session = Depends(get_db),
 ) -> dict:
-    extracted = unpack_upload_files(file, files, synthetic)
+    if not has_permission(user, "case:create"):
+        raise PublicError(403, "Case creation is not permitted for this account.")
+    if not has_permission(user, "document:upload"):
+        raise PublicError(403, "Document upload is not permitted for this account.")
+    uploads = intake_uploads(file, files, synthetic=synthetic)
+    extracted = [(doc.filename, doc.content) for doc in uploads]
     if not extracted:
-        raise HTTPException(422, "Select at least one document or medical folder.")
+        raise PublicError(422, "Select at least one document or medical folder.")
 
     metadata = extract_metadata_from_extracted_files(extracted)
 
     claimant_name = (name or "").strip() or metadata["claimantName"]
+    remaining_seconds(60)
     titles = [t.strip() for t in (contentions or "").splitlines() if t.strip()]
     if not titles:
         titles = [c["title"] for c in metadata["contentions"]]
@@ -552,7 +577,7 @@ def create_esr(
         file_hash = hashlib.sha256(extracted[0][1]).hexdigest()
         existing_doc = next((doc for doc in state.get("evidenceDocumentsById", {}).values() if doc.get("sourceHash") == file_hash), None)
         if existing_doc:
-            raise HTTPException(409, f"This document was already uploaded in Case '{existing_doc.get('esrId')}'. Duplicate case creation blocked.")
+            raise PublicError(409, "This document was already uploaded. Duplicate case creation was blocked.")
 
     esr = add_case(state, claimant_name, titles, user.user_id, now, is_simulated=is_sim)
     esr["specialInstructions"] = instructions
@@ -589,23 +614,15 @@ def create_esr(
 
     # Queue ALL files from the folder/batch into the new ESR
     doc_ids = []
-    for fn, ct in extracted:
-        doc_id = queue_document(db, state, esr, fn, ct, now)
+    grant_creator_case_access(db, user, esr["id"])
+    for doc in uploads:
+        doc_id = queue_document(db, state, esr, doc.filename, doc.content, now,
+                                actor_id=user.user_id, inspection=doc)
         doc_ids.append(doc_id)
 
     next_state = save_state(db, state, esr["id"])
     db.commit()
-    return {"esrId": esr["id"], "documentId": doc_ids[0] if doc_ids else None, "documentIds": doc_ids, "state": with_triage_view(with_intake_views(next_state))}
-
-
-def receive_case(db: Session, actor: str, name: str | None, titles: list[str], filename: str, content: bytes) -> dict:
-    state = get_state(db)
-    now = timestamp()
-    esr = add_case(state, name, titles, actor, now)
-    doc_id = queue_document(db, state, esr, filename, content, now)
-    next_state = save_state(db, state, esr["id"])
-    db.commit()
-    return {"esrId": esr["id"], "documentId": doc_id, "state": with_triage_view(with_intake_views(next_state))}
+    return {"esrId": esr["id"], "documentId": doc_ids[0] if doc_ids else None, "documentIds": doc_ids, "state": intake_state_view(db, user, next_state)}
 
 
 @router.get("/exam-management/examples")
@@ -613,15 +630,43 @@ def exam_management_examples(_user: CurrentUser = Depends(intake_actor)) -> dict
     return {"items": [{"id": key, "title": title} for key, (title, _) in scenario_files().items()]}
 
 
-def receive_exam_management(db: Session, user: CurrentUser, filename: str, content: bytes, *, bundled: bool = False) -> dict:
-    parsed = parse_exam_request(content)
+def receive_exam_management(
+    db: Session, user: CurrentUser, document: InspectedDocument, *,
+    bundled: bool = False, attachments: tuple[InspectedDocument, ...] = (),
+    city: str = "", state_code: str = "", postal_code: str = "",
+) -> dict:
+    if not has_permission(user, "case:create") or not has_permission(user, "document:upload"):
+        raise PublicError(403, "Case creation is not permitted for this account.")
+    parsed = parse_exam_request(document.content)
     state = get_state(db)
     existing = next((esr for esr in state["esrsById"].values()
                      if esr.get("examManagement", {}).get("esrId") == parsed.reference), None) if bundled else None
-    esr, created = (existing, False) if existing else import_exam_request(db, state, parsed, content, filename, user.user_id)
+    esr, created = (existing, False) if existing else import_exam_request(
+        state, parsed, document.content, document.filename, user.user_id,
+    )
+    doc_ids = []
     if created:
-        _save_intake_snapshot(db, state, timestamp())
-    return {"esrId": esr["id"], "created": created, "state": with_triage_view(with_intake_views(state))}
+        grant_creator_case_access(db, user, esr["id"])
+        document_id = esr["evidenceDocumentIds"][0]
+        state["evidenceDocumentsById"][document_id]["security"] = store_original(
+            db, document, document_id, esr["id"], user.user_id,
+        )
+        vet = state["veteransById"][esr["veteranId"]]
+        if city and not parsed.city:
+            vet["city"] = city
+        if state_code and not parsed.state_code:
+            vet["stateCode"] = state_code
+        if postal_code and not parsed.postal_code:
+            vet["postalCode"] = esr["postalCode"] = postal_code
+        now = timestamp()
+        for item in attachments:
+            doc_ids.append(queue_document(db, state, esr, item.filename, item.content, now,
+                                          actor_id=user.user_id, inspection=item))
+        _save_intake_snapshot(db, state, now)
+    else:
+        intake_case(db, user, esr["id"], state)
+    return {"esrId": esr["id"], "created": created, "documentIds": doc_ids,
+            "state": intake_state_view(db, user, state)}
 
 
 @router.post("/exam-management/examples/{scenario_id}", status_code=202)
@@ -629,18 +674,19 @@ def receive_exam_management_example(scenario_id: str, user: CurrentUser = Depend
                                     db: Session = Depends(get_db)) -> dict:
     scenario = scenario_files().get(scenario_id)
     if not scenario:
-        raise HTTPException(404, "This example request is unavailable.")
+        raise PublicError(404, "This example request is unavailable.")
     _, path = scenario
     loaded = read_bundled_request(path)
     if not loaded:
-        raise HTTPException(503, "This example request could not be read.")
+        raise PublicError(503, "This example request could not be read.")
     parsed, content = loaded
     state = get_state(db)
     existing = next((esr for esr in state["esrsById"].values()
                      if esr.get("examManagement", {}).get("esrId") == parsed.reference), None)
     if existing:
-        raise HTTPException(409, f"This ESR scenario is already active in Intake (Case ID: {existing['id']}). Duplicate entry blocked.")
-    return receive_exam_management(db, user, path.name, content, bundled=True)
+        raise PublicError(409, "This ESR scenario is already active in Intake. Duplicate entry was blocked.")
+    document = inspect_original(path.name, content, synthetic=True, allowed=frozenset({".xml"}))
+    return receive_exam_management(db, user, document, bundled=True)
 
 
 @router.post("/exam-management/esrs", status_code=202)
@@ -654,57 +700,29 @@ def receive_exam_management_upload(
     user: CurrentUser = Depends(intake_actor),
     db: Session = Depends(get_db),
 ) -> dict:
+    if not has_permission(user, "case:create") or not has_permission(user, "document:upload"):
+        raise PublicError(403, "Case creation is not permitted for this account.")
     if not synthetic:
-        raise HTTPException(422, "Confirm that the document contains no real claimant records.")
-    extracted = unpack_upload_files(file, files, synthetic)
-    if not extracted:
-        raise HTTPException(422, "Choose an Exam Management XML file or medical folder.")
+        raise PublicError(422, "Confirm that the document contains no real claimant records.")
+    uploads = intake_uploads(file, files, synthetic=synthetic)
+    if not uploads:
+        raise PublicError(422, "Choose an Exam Management XML file or medical folder.")
 
-    xml_item = next(((fn, ct) for fn, ct in extracted if fn.lower().endswith(".xml")), None)
-    if not xml_item:
-        raise HTTPException(422, "Choose an Exam Management XML file.")
-
-    xml_filename, xml_content = xml_item
-    if len(xml_content) > MAX_XML_BYTES:
-        raise HTTPException(413, "The XML file may be up to 2 MB.")
-
-    parsed = parse_exam_request(xml_content)
+    xml_docs = [doc for doc in uploads if doc.extension == ".xml"]
+    if len(xml_docs) != 1:
+        raise PublicError(422, "Choose exactly one Exam Management XML file.")
+    parsed = parse_exam_request(xml_docs[0].content)
     state = get_state(db)
     existing = next((esr for esr in state["esrsById"].values()
                      if esr.get("examManagement", {}).get("esrId") == parsed.reference), None)
     if existing:
-        raise HTTPException(409, f"This ESR already exists in Intake (Case ID: {existing['id']}). Duplicate entry blocked.")
+        raise PublicError(409, "This ESR already exists in Intake. Duplicate entry was blocked.")
 
-    res = receive_exam_management(db, user, xml_filename, xml_content)
-    esr_id = res["esrId"]
-
-    # Fill missing address fields from optional form inputs & queue all non-XML medical files
-    non_xml_items = [(fn, ct) for fn, ct in extracted if fn != xml_filename and not fn.lower().endswith(".xml")]
-    fallback_city = "" if parsed.city else (city or "").strip()
-    fallback_state = "" if parsed.state_code else normalize_state_code(state_code)
-    fallback_postal = "" if parsed.postal_code else (postal_code or "").strip()
-
-    if non_xml_items or fallback_city or fallback_state or fallback_postal:
-        state = get_state(db)
-        esr = state["esrsById"][esr_id]
-        vet = state["veteransById"].get(esr.get("veteranId"), {})
-        if fallback_city:
-            vet["city"] = fallback_city
-        if fallback_state:
-            vet["stateCode"] = fallback_state
-        if fallback_postal:
-            vet["postalCode"] = fallback_postal
-            esr["postalCode"] = fallback_postal
-        now = timestamp()
-        doc_ids = []
-        for fn, ct in non_xml_items:
-            doc_id = queue_document(db, state, esr, fn, ct, now)
-            doc_ids.append(doc_id)
-        next_state = save_state(db, state, esr["id"])
-        db.commit()
-        return {"esrId": esr_id, "created": res.get("created", True), "documentIds": doc_ids, "state": with_triage_view(with_intake_views(next_state))}
-
-    return res
+    return receive_exam_management(
+        db, user, xml_docs[0], attachments=tuple(doc for doc in uploads if doc.extension != ".xml"),
+        city=(city or "").strip(), state_code=normalize_state_code(state_code),
+        postal_code=(postal_code or "").strip(),
+    )
 
 
 @router.post("/esrs/{esr_id}/documents", status_code=202)
@@ -713,41 +731,139 @@ def attach_document(esr_id: str,
                     files: list[UploadFile] = File(None),
                     synthetic: Annotated[bool, Form()] = True,
                     _user: CurrentUser = Depends(intake_actor), db: Session = Depends(get_db)) -> dict:
-    if not synthetic:
-        raise HTTPException(422, "Confirm that the document contains no real claimant records.")
-    extracted = unpack_upload_files(file, files, synthetic)
-    if not extracted:
-        raise HTTPException(422, "Select at least one supported source file or medical folder.")
-
+    if not has_permission(_user, "document:upload"):
+        raise PublicError(403, "Document upload is not permitted for this account.")
     state = get_state(db)
+    intake_case(db, _user, esr_id, state)
+    if not synthetic:
+        raise PublicError(422, "Confirm that the document contains no real claimant records.")
+    uploads = intake_uploads(file, files, synthetic=synthetic)
+    if not uploads:
+        raise PublicError(422, "Select at least one supported source file or medical folder.")
+
     esr = open_case(state, esr_id)
     now = timestamp()
     doc_ids = []
-    for fn, ct in extracted:
-        doc_id = queue_document(db, state, esr, fn, ct, now)
+    for doc in uploads:
+        doc_id = queue_document(db, state, esr, doc.filename, doc.content, now,
+                                actor_id=_user.user_id, inspection=doc)
         doc_ids.append(doc_id)
     next_state = save_state(db, state, esr["id"])
     db.commit()
-    return {"esrId": esr_id, "documentId": doc_ids[0] if doc_ids else None, "documentIds": doc_ids, "state": with_triage_view(with_intake_views(next_state))}
+    return {"esrId": esr_id, "documentId": doc_ids[0] if doc_ids else None, "documentIds": doc_ids, "state": intake_state_view(db, _user, next_state)}
 
 
 @router.post("/esrs/{esr_id}/documents/{document_id}/retry", status_code=202)
 def retry_document(esr_id: str, document_id: str, _user: CurrentUser = Depends(intake_actor),
                    db: Session = Depends(get_db)) -> dict:
+    if not has_permission(_user, "document:upload"):
+        raise PublicError(403, "Document processing is not permitted for this account.")
     state = get_state(db)
+    intake_case(db, _user, esr_id, state)
     esr = open_case(state, esr_id)
     doc = state["evidenceDocumentsById"].get(document_id)
     if not doc or doc["esrId"] != esr_id:
-        raise HTTPException(404, "Document not found.")
+        raise PublicError(404, "Document not found.")
     job = db.get(OutboxJob, document_id.removeprefix("doc-"))
-    if not job or job.status != "failed":
-        raise HTTPException(409, "Only a document with a retryable processing error can be retried.")
+    if not job or job.status not in {"failed", "blocked"} or job.task_name != TASK_NAME:
+        raise PublicError(409, "Only a document with a retryable processing error can be retried.")
+    payload = dict(job.payload or {})
+    if payload.get("documentId") != document_id:
+        raise PublicError(404, "Document not found.")
+    digest = str(doc.get("sourceHash") or "")
+    if not doc.get("security"):
+        filename, content = old_job_contents(job, digest)
+        inspection = inspect_original(filename, content, synthetic=True)
+        doc["security"] = store_original(db, inspection, document_id, esr_id, _user.user_id)
+    else:
+        verified_original(db, document_id, esr_id, digest, doc=doc)
+    job.payload = {
+        "documentId": document_id, "sha256": digest, "esrId": esr_id,
+        "authorizedActor": _user.user_id, "authorizedPermissions": ["document:upload"],
+    }
     now = timestamp()
     touch(doc, now, classificationStatus="queued", processing={"provider": settings.intake_provider, "status": "queued"})
     touch(esr, now, intakeStatus="processing")
     job.status = "queued"
     next_state = save_state(db, state, esr["id"])
     db.commit()
-    return {"esrId": esr_id, "documentId": document_id, "state": with_triage_view(with_intake_views(next_state))}
+    return {"esrId": esr_id, "documentId": document_id, "state": intake_state_view(db, _user, next_state)}
+
+
+@router.get("/esrs/{esr_id}/documents/{document_id}/original")
+def download_original(
+    esr_id: str, document_id: str, user: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    if settings.app_env != "dev" or user.role != "staff" or not has_permission(user, "document:read"):
+        raise SecurityRejection(404, "document_access_denied", "Document not found.")
+    state = get_state(db, initialize=False)
+    intake_case(db, user, esr_id, state)
+    doc = (state.get("evidenceDocumentsById") or {}).get(document_id)
+    if not doc or doc.get("esrId") != esr_id:
+        raise SecurityRejection(404, "document_access_denied", "Document not found.")
+    original = verified_original(db, document_id, esr_id, str(doc.get("sourceHash") or ""), doc=doc)
+    if original.file_format == ".pdf" and inspect_binary(".pdf", original.content)["previewOnly"]:
+        raise SecurityRejection(
+            409, "document_pdf_preview_only",
+            "This PDF contains interactive features. Its text is available in the workspace.",
+        )
+    revalidate_staff_access(db, user, state, {esr_id})
+    from app.security.documents.policy import MEDIA_TYPES, safe_filename
+
+    filename = quote(redact_text(safe_filename(original.display_filename)), safe="")
+    return Response(
+        content=original.content,
+        media_type=sorted(MEDIA_TYPES[original.file_format])[0],
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{filename}",
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.post("/esrs/{esr_id}/documents/{document_id}/reinspect")
+def reinspect_document(
+    esr_id: str, document_id: str, user: CurrentUser = Depends(intake_actor),
+    db: Session = Depends(get_db),
+) -> dict:
+    if not (has_permission(user, "document:upload") and has_permission(user, "document:review")):
+        raise SecurityRejection(404, "document_access_denied", "Document not found.")
+    state = get_state(db, initialize=False)
+    intake_case(db, user, esr_id, state)
+    doc = (state.get("evidenceDocumentsById") or {}).get(document_id)
+    if not doc or doc.get("esrId") != esr_id:
+        raise SecurityRejection(404, "document_access_denied", "Document not found.")
+    digest = str(doc.get("sourceHash") or "")
+    original = verified_original(db, document_id, esr_id, digest, doc=doc, require_approval=False)
+    if settings.document_scanner == "synthetic" and original.scan_status != ScanStatus.SYNTHETIC:
+        raise SecurityRejection(503, "document_real_scan_required", "Real document inspection is required.")
+    now = timestamp()
+    try:
+        inspection = inspect_original(
+            original.display_filename, original.content, synthetic=True,
+        )
+        scan = inspection.scan
+        original.scan_status = scan.status
+        original.scanner_engine = scan.engine
+        original.scanner_signatures = scan.signatures
+        original.policy_version = POLICY_VERSION
+        failure = None
+    except SecurityRejection as exc:
+        original.scan_status = "rejected" if exc.status_code == 422 else "security_error"
+        original.scanner_engine = ""
+        original.scanner_signatures = ""
+        failure = exc
+    original.inspected_at = datetime.fromisoformat(now)
+    touch(doc, now, security={
+        "status": original.scan_status, "policyVersion": original.policy_version, "originalId": document_id,
+    })
+    revalidate_staff_access(db, user, state, {esr_id})
+    save_next_state(db, state["revision"], state)
+    db.commit()
+    if failure is not None:
+        raise failure
+    return {"documentId": document_id, "status": original.scan_status}
 
 

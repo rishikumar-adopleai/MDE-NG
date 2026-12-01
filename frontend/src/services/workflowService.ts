@@ -5,7 +5,13 @@ import type {
 import { refreshWorkItems } from '../domain/selectors.ts';
 
 export class WorkflowRuleError extends Error {
-  constructor(message: string) { super(message); this.name = 'WorkflowRuleError'; }
+  readonly safeForApi: boolean;
+
+  constructor(message: string, safeForApi = true) {
+    super(message);
+    this.name = 'WorkflowRuleError';
+    this.safeForApi = safeForApi;
+  }
 }
 
 let activitySequence = 0;
@@ -377,7 +383,7 @@ export function holdAppointment(state: WorkspaceState, requirementOrExamId: Enti
   };
   if (typeof slot?.facilityId !== 'string' || !slot.facilityId) throw new WorkflowRuleError('Select the exact available slot and facility.');
   const reason = isExaminerEligible(state, examination, examinerId, slot.modality, slot);
-  if (reason) throw new WorkflowRuleError(reason);
+  if (reason) throw new WorkflowRuleError(reason, false);
   if (examination.appointmentIds.some(id => ['held', 'confirmed-locally', 'reschedule-requested', 'completed'].includes(state.appointmentsById[id]?.status))) throw new WorkflowRuleError('This examination already has an active appointment.');
   const veteran = state.veteransById[state.esrsById[esrId].veteranId];
   const travel = appointmentTravel(state, esrId, slot.facilityId, slot.modality, requirementRecords.some(item => item.requiredSpecialties.length > 0));
@@ -420,12 +426,12 @@ export function confirmAppointment(state: WorkspaceState, appointmentId: EntityI
   if (!appointment) throw new WorkflowRuleError('The selected appointment is no longer available.');
   if (!['held', 'reschedule-requested'].includes(appointment.status)) throw new WorkflowRuleError('Only a held appointment can be confirmed.');
   const { reasons, method } = appointmentConfirmation(state, appointment);
-  if (reasons[0]) throw new WorkflowRuleError(reasons[0]);
+  if (reasons[0]) throw new WorkflowRuleError(reasons[0], false);
   const logistics = appointment.localLogistics!;
   if (logistics.travelDistanceMiles > logistics.travelLimitMiles && logistics.consentStatus !== 'simulated-recorded') throw new WorkflowRuleError('Record express claimant consent before confirming travel beyond the applicable mileage threshold.');
   const exam = state.examinationsById[appointment.examinationId];
   const reason = exam && isExaminerEligible(state, exam, appointment.examinerId, appointment.modality, appointment, appointment.id);
-  if (!exam || reason) throw new WorkflowRuleError(reason ?? 'The examination is no longer available.');
+  if (!exam || reason) throw new WorkflowRuleError(reason ?? 'The examination is no longer available.', !reason);
   const now = nowIso();
   const next = copyMaps(state, ['appointmentsById', 'activitiesById', 'communicationsById']);
   const veteran = state.veteransById[state.esrsById[appointment.esrId].veteranId];
@@ -479,7 +485,7 @@ export function rescheduleAppointment(state: WorkspaceState, appointmentId: Enti
   if (appointment.startsAt === slot.startsAt && appointment.facilityId === slot.facilityId && appointment.modality === slot.modality) throw new WorkflowRuleError('Select a different appointment slot.');
   const exam = state.examinationsById[appointment.examinationId];
   const reason = exam && isExaminerEligible(state, exam, appointment.examinerId, slot.modality, slot, appointment.id);
-  if (!exam || reason) throw new WorkflowRuleError(reason ?? 'The examination is no longer available.');
+  if (!exam || reason) throw new WorkflowRuleError(reason ?? 'The examination is no longer available.', !reason);
   if (exam.requiredDbqIds.some(id => state.dbqsById[id]?.signedVersionId)) throw new WorkflowRuleError('A signed clinical report is already on file for this examination.');
   const travel = appointmentTravel(state, appointment.esrId, slot.facilityId, slot.modality, exam.requirementIds.some(id => state.examinationRequirementsById[id]?.requiredSpecialties.length > 0));
   const now = nowIso();
@@ -581,7 +587,7 @@ export function completeClinicalReview(state: WorkspaceState, dbqId: EntityId, a
   if (!['draft', 'in-progress', 'awaiting-clinician-review'].includes(dbq.status)) throw new WorkflowRuleError('This DBQ is not in an editable clinical review state.');
   if (dbq.signedVersionId === dbq.currentVersionId) throw new WorkflowRuleError('This report version already has a local clinician sign-off and is locked.');
   const errors = validateDbqValues(dbq);
-  if (errors.length) throw new WorkflowRuleError(errors.join(' '));
+  if (errors.length) throw new WorkflowRuleError(errors.join(' '), false);
   const exam = assertClinicalAccess(state, dbq.esrId, dbq.examinationId);
   const savedVersion = state.dbqVersionsById[dbq.currentVersionId];
   if (!savedVersion || savedVersion.dbqId !== dbq.id || attestation?.confirmed !== true ||
@@ -630,7 +636,8 @@ const CORE_QA_CHECK_KEYS = ['required-fields', 'clinician-signoff', 'evidence-li
 export function qaApprovalBlockers(state: WorkspaceState, review: QAReview, manualOverride = false) {
   const dbq = state.dbqsById[review.dbqId];
   const checks = review.checks ?? [];
-  const active = review.findingIds.map(id => state.qaFindingsById[id]).filter(item => ['open','correction-requested'].includes(item?.status));
+  const findings = review.findingIds.map(id => state.qaFindingsById[id]).filter(Boolean);
+  const active = findings.filter(item => ['open', 'correction-requested'].includes(item?.status));
   const hasCoreChecks = CORE_QA_CHECK_KEYS.every(key => checks.some(item => item.key === key && item.versionId === review.versionId));
   const aiRequiresManualOverride = Boolean(
     review.aiAudit &&
@@ -638,11 +645,21 @@ export function qaApprovalBlockers(state: WorkspaceState, review: QAReview, manu
     !manualOverride &&
     !review.manualAiOverride?.confirmed
   );
+
+  const isCheckDispositioned = (check: NonNullable<QAReview['checks']>[number]) => {
+    if (['passed', 'not-applicable'].includes(check.status)) return true;
+    if (check.status === 'failed') return false;
+    const relFindings = findings.filter(f => f.checkKey === check.key || (check.ruleId && f.ruleId === check.ruleId));
+    return relFindings.length > 0 && relFindings.every(f => f.status === 'resolved');
+  };
+
+  const undispositionedChecks = checks.filter(item => !isCheckDispositioned(item));
+
   return [
     ...(dbq?.signedVersionId !== review.versionId || dbq.currentVersionId !== review.versionId || dbq.localReviewState !== 'review-recorded' ? ['A recorded sign-off is required for the current report revision.'] : []),
     ...(review.isStale ? [`QA review is stale (${review.staleReason ?? 'linked evidence changed'}); re-run Stage 5 checks/audit before approval.`] : []),
     ...(!hasCoreChecks || checks.some(item => item.versionId !== review.versionId) ? ['Run the deterministic checks for the current signed version.'] : []),
-    ...(checks.some(item => ['failed', 'human-review-required', 'unable-to-verify'].includes(item.status) || (item.severity === 'blocking' && !['passed', 'not-applicable'].includes(item.status))) ? ['Resolve or disposition failed, unverified, or human-review deterministic QA checks before approval.'] : []),
+    ...(undispositionedChecks.length > 0 ? ['Resolve or disposition failed, unverified, or human-review deterministic QA checks before approval.'] : []),
     ...(active.some(item => ['blocking', 'review'].includes(item.severity)) ? ['Resolve or return every blocking and human-review finding.'] : []),
     ...(aiRequiresManualOverride ? ['AI clinical audit failed or was partial; confirm manual human QA inspection before approval.'] : []),
   ];
@@ -703,7 +720,7 @@ export function resubmitCorrection(state: WorkspaceState, dbqId: EntityId, value
   if (!dbq || !correction) throw new WorkflowRuleError('No open correction task is linked to this DBQ.');
   assertClinicalAccess(state, dbq.esrId, dbq.examinationId);
   const errors = validateDbqValues(dbq, values);
-  if (errors.length) throw new WorkflowRuleError(errors.join(' '));
+  if (errors.length) throw new WorkflowRuleError(errors.join(' '), false);
   const now = nowIso();
   const keys: (keyof WorkspaceState)[] = ['dbqsById', 'dbqVersionsById', 'qaReviewsById', 'examinationsById', 'correctionRequestsById', 'activitiesById'];
   const next = copyMaps(state, keys);
@@ -780,8 +797,8 @@ export function runQAChecklist(state: WorkspaceState, reviewId: EntityId) {
     'dbq-scope-bva': 'form-version',
   };
   checks.filter((check) => ['failed', 'human-review-required', 'unable-to-verify'].includes(check.status)).forEach((check) => {
-    const alreadyOpen = findingIds.map((id) => next.qaFindingsById[id]).some((finding) => finding?.origin === 'deterministic' && finding.versionId === version.id && finding.checkKey === check.key && ['open', 'correction-requested'].includes(finding.status));
-    if (alreadyOpen) return;
+    const alreadyHandled = findingIds.map((id) => next.qaFindingsById[id]).some((finding) => finding?.origin === 'deterministic' && finding.versionId === version.id && finding.checkKey === check.key);
+    if (alreadyHandled) return;
     const id = `finding-rule-${review.id}-${check.key}-${Date.now()}-${++activitySequence}`;
     next.qaFindingsById[id] = {
       id, version: 1, createdAt: now, updatedAt: now, esrId: review.esrId, qaReviewId: review.id, dbqId: dbq.id,
@@ -800,7 +817,7 @@ export function approveQAReview(state: WorkspaceState, reviewId: EntityId, appro
   const review = state.qaReviewsById[reviewId];
   const dbq = requireQAReview(state, review);
   const blockers = qaApprovalBlockers(state, review, Boolean(manualOverride));
-  if (blockers[0]) throw new WorkflowRuleError(blockers[0]);
+  if (blockers[0]) throw new WorkflowRuleError(blockers[0], false);
   if (!approvalNote.trim() || approvalNote.length > 3000) throw new WorkflowRuleError('Record the independent reviewer decision before approving.');
   if (review.aiAudit && (['failed', 'partial'].includes(review.aiAudit.status ?? '') || review.aiAudit.manualReviewRequired) && approvalNote.trim().length < 10) {
     throw new WorkflowRuleError('When AI clinical audit failed or was partial, enter an approval note (minimum 10 characters) documenting your manual review.');
@@ -1073,9 +1090,9 @@ export function validateResultsPackage(state: WorkspaceState, packageId: EntityI
 
 export function prepareResultsPackage(state: WorkspaceState, packageId: EntityId) {
   const pack = requirePackage(state, packageId);
-  if (pack.validationStatus !== 'passed' || ['awaiting-response','accepted'].includes(pack.simulatedResponse ?? '')) throw new WorkflowRuleError(pack.blockingReasons[0] ?? 'Run package validation and resolve its blockers before preparation.');
+  if (pack.validationStatus !== 'passed' || ['awaiting-response','accepted'].includes(pack.simulatedResponse ?? '')) throw new WorkflowRuleError(pack.blockingReasons[0] ?? 'Run package validation and resolve its blockers before preparation.', !pack.blockingReasons[0]);
   const contents = packageContents(state, pack.esrId);
-  if (contents.issues[0]) throw new WorkflowRuleError(contents.issues[0]);
+  if (contents.issues[0]) throw new WorkflowRuleError(contents.issues[0], false);
   const now = nowIso();
   const next = copyMaps(state, ['resultsPackagesById', 'deliveryEventsById', 'activitiesById']);
   next.resultsPackagesById[packageId] = update(pack, { preparationStatus: 'prepared-locally', preparedManifest: contents.manifest, externalState: 'not-enabled' }, now);
@@ -1115,7 +1132,7 @@ export function simulatePackageTransmission(state: WorkspaceState, packageId: En
   if (pack.simulatedResponse === 'awaiting-response') throw new WorkflowRuleError('An internal review response is already pending for this package.');
   if (pack.simulatedResponse === 'accepted') throw new WorkflowRuleError('This package has already been accepted in internal review.');
   const contents = packageContents(state, pack.esrId);
-  if (contents.issues[0]) throw new WorkflowRuleError(contents.issues[0]);
+  if (contents.issues[0]) throw new WorkflowRuleError(contents.issues[0], false);
   if (pack.preparedManifest && JSON.stringify(pack.preparedManifest) !== JSON.stringify(contents.manifest)) throw new WorkflowRuleError('Package contents changed. Validate and prepare the current revision again.');
   const now = nowIso();
   const next = copyMaps(state, ['resultsPackagesById', 'deliveryEventsById', 'activitiesById']);
@@ -1308,7 +1325,7 @@ export function closeESR(state: WorkspaceState, esrId: EntityId, note: string) {
   if (!esr) throw new WorkflowRuleError('The selected ESR is no longer available.');
   if (esr.workflowClosedAt) throw new WorkflowRuleError('This ESR has already been closed in the local workflow.');
   const blockers = closureBlockers(state, esrId);
-  if (blockers[0]) throw new WorkflowRuleError(blockers[0]);
+  if (blockers[0]) throw new WorkflowRuleError(blockers[0], false);
   if (!note.trim() || note.length > 3000) throw new WorkflowRuleError('Add a local closure note.');
   const now = nowIso();
   const next = copyMaps(state, ['esrsById', 'resultsPackagesById', 'deliveryEventsById', 'activitiesById']);
@@ -1368,11 +1385,11 @@ export function uploadContentionDocuments(
   for (const cid of contentionIds) {
     const elig = contents.contentionEligibility[cid];
     if (!elig || !elig.eligible) {
-      throw new WorkflowRuleError(elig?.issues[0] ?? `Contention ${cid} is not eligible for upload (missing signed/QA-approved DBQ or diagnostics).`);
+      throw new WorkflowRuleError(elig?.issues[0] ?? 'This contention needs signed and QA-approved reports before upload.', !elig?.issues[0]);
     }
     const prev = existingDeliveries[cid];
     if (prev?.immutableLockedAt) {
-      throw new WorkflowRuleError(`Contention ${cid} already has an immutable delivered submission.`);
+      throw new WorkflowRuleError('This contention already has an immutable delivered submission.');
     }
     const docKeys = [
       ...elig.reports.map(r => `dbq:${r.dbqId}:${r.revisionId}`),
@@ -1459,14 +1476,14 @@ export function sendContentionRap(
   for (const cid of contentionIds) {
     const elig = contents.contentionEligibility[cid];
     if (!elig || !elig.eligible) {
-      throw new WorkflowRuleError(elig?.issues[0] ?? `Contention ${cid} is not eligible for RAP delivery.`);
+      throw new WorkflowRuleError(elig?.issues[0] ?? 'This contention is not eligible for RAP delivery.', !elig?.issues[0]);
     }
     const rec = deliveries[cid];
     if (!rec || rec.documentUploadStatus !== 'uploaded') {
-      throw new WorkflowRuleError(`Document upload must succeed for contention ${cid} before sending RAP.`);
+      throw new WorkflowRuleError('Document upload must succeed before sending RAP for this contention.');
     }
     if (rec.rapTransmissionStatus === 'sent' && rec.receiptConfirmationStatus === 'confirmed') {
-      throw new WorkflowRuleError(`Duplicate RAP blocked: RAP for contention ${cid} is already sent and confirmed.`);
+      throw new WorkflowRuleError('Duplicate RAP blocked. RAP for this contention was already sent and confirmed.');
     }
     elig.reports.forEach(r => reportsMap.set(r.dbqId, r));
     elig.diagnosticResultIds.forEach(id => diagSet.add(id));
@@ -1579,7 +1596,7 @@ export function createLinkedReworkESR(
     );
   });
   if (duplicate) {
-    throw new WorkflowRuleError(`Duplicate Rework ESR blocked: active rework ${duplicate.id} already tracks these contentions and instructions.`);
+    throw new WorkflowRuleError('Duplicate Rework ESR blocked. Active rework already tracks these contentions and instructions.');
   }
 
   const now = nowIso();
@@ -1716,7 +1733,7 @@ export function assessReworkESR(
   state: WorkspaceState,
   reworkEsrId: EntityId,
   decision: {
-    route: 'report-correction' | 'additional-exam-deferred' | 'technical-delivery-issue' | 'pending-clarification';
+    route: 'report-correction' | 'additional-exam' | 'additional-exam-deferred' | 'technical-delivery-issue' | 'pending-clarification';
     assessmentNote: string;
     deficiencyCategory?: ReworkAnalyticsRecord['deficiencyCategory'];
     responsibleStage?: ReworkAnalyticsRecord['responsibleStage'];
@@ -1737,7 +1754,7 @@ export function assessReworkESR(
   }
 
   const now = nowIso();
-  const next = copyMaps(state, ['esrsById', 'contentionsById', 'examinationRequirementsById', 'examinationsById', 'appointmentsById', 'dbqsById', 'dbqVersionsById', 'resultsPackagesById', 'reworkAnalyticsById', 'activitiesById']);
+  const next = copyMaps(state, ['esrsById', 'contentionsById', 'examinationRequirementsById', 'examinationsById', 'appointmentsById', 'dbqsById', 'dbqVersionsById', 'qaReviewsById', 'qaFindingsById', 'resultsPackagesById', 'reworkAnalyticsById', 'activitiesById']);
   if (!next.reworkAnalyticsById) next.reworkAnalyticsById = {};
 
   const rd = esr.reworkDetails;
@@ -1765,10 +1782,10 @@ export function assessReworkESR(
   }
 
   if (decision.route === 'report-correction') {
-    // Spawn Stage 4 correction DBQ revision(s) per affected DBQ (preserving V1 immutable)
+    // 1. "Medical report correction" routes to Stage 5 (Internal QA) first with the VA defect note pinned,
+    // allowing QA to determine whether Stage 4 clinical re-signing is required.
     const clonedDbqs: EntityId[] = [];
     const origDbqs = rd.affectedDbqIds.map(id => state.dbqsById[id]).filter(Boolean);
-    // Group by original examination or create one Rework Examination per orig DBQ set
     const origDbqGroups = origDbqs.length ? origDbqs : [];
     const rwReqId = `req-${reworkEsrId}`;
     const firstOrigExam = origDbqGroups[0] ? state.examinationsById[origDbqGroups[0].examinationId] : undefined;
@@ -1778,12 +1795,12 @@ export function assessReworkESR(
 
     next.examinationRequirementsById[rwReqId] = {
       id: rwReqId, version: 1, createdAt: now, updatedAt: now, esrId: reworkEsrId,
-      contentionIds: [...rd.reworkContentionIds], title: `Rework Assessment (${rd.reworkCategory})`,
+      contentionIds: [...rd.reworkContentionIds], title: `Rework Report Correction (${rd.reworkCategory})`,
       examinationType: origDbqGroups[0]?.formType ?? 'Rework Report Review',
       requiredSpecialties: [], requiredCredentials: [], permittedModalities: [origAppt?.modality ?? 'in-person'],
       requestedDbqTypes: [...new Set(origDbqGroups.map(d => d.formType))],
       requestedDiagnostics: [], selectedModality: origAppt?.modality ?? 'in-person',
-      dbqIds: [], diagnosticOrderIds: [], status: 'scheduled',
+      dbqIds: [], diagnosticOrderIds: [], status: 'completed',
     };
     next.appointmentsById[rwApptId] = {
       id: rwApptId, version: 1, createdAt: now, updatedAt: now, esrId: reworkEsrId,
@@ -1818,9 +1835,36 @@ export function assessReworkESR(
         id: rwDbqId, version: 1, createdAt: now, updatedAt: now, examinationId: rwExamId,
         esrId: reworkEsrId, contentionIds: finalContIds, formType: origDbq.formType, formVersion: origDbq.formVersion,
         catalogReference: origDbq.catalogReference, values: baseValues, versionIds: [rwVerId],
-        currentVersionId: rwVerId, status: 'in-progress', validationErrors: [], localReviewState: 'not-ready',
+        currentVersionId: rwVerId, status: 'ready-for-qa', validationErrors: [], localReviewState: 'review-recorded',
+        signedVersionId: rwVerId,
+        localAttestation: origDbq.localAttestation ? {
+          ...origDbq.localAttestation,
+          versionId: rwVerId,
+          at: now,
+        } : undefined,
       };
       clonedDbqs.push(rwDbqId);
+
+      // Create Stage 5 QA Review with pinned VA defect note
+      const rwQaId = `qa-${reworkEsrId}-${origDbq.id}`;
+      const findingId = `finding-rework-${rwQaId}`;
+      next.qaFindingsById[findingId] = {
+        id: findingId, version: 1, createdAt: now, updatedAt: now, esrId: reworkEsrId,
+        qaReviewId: rwQaId, dbqId: rwDbqId, versionId: rwVerId,
+        sectionReference: 'VA Rework Defect Notice', issueCategory: 'attachment',
+        severity: 'blocking', title: `VA Defect Note (#${rd.reworkSequence}): ${rd.reworkCategory}`,
+        supportingEvidenceIds: [], reviewerId: actorId, status: 'open',
+        comments: [rd.vaSpecialInstructions],
+        resolutionHistory: [{ at: now, actorId, status: 'open', comment: rd.vaSpecialInstructions }],
+        origin: 'reviewer',
+      };
+      next.qaReviewsById[rwQaId] = {
+        id: rwQaId, version: 1, createdAt: now, updatedAt: now, esrId: reworkEsrId,
+        dbqId: rwDbqId, versionId: rwVerId, reviewerId: 'user-qa', status: 'queued',
+        checks: [], findingIds: [findingId],
+        isVaReportFix: true, vaFixNote: rd.vaSpecialInstructions,
+        reviewerComment: `VA Rework #${rd.reworkSequence} (${rd.reworkCategory}): ${rd.vaSpecialInstructions}`,
+      };
     }
 
     next.examinationRequirementsById[rwReqId].dbqIds = clonedDbqs;
@@ -1828,11 +1872,45 @@ export function assessReworkESR(
       id: rwExamId, version: 1, createdAt: now, updatedAt: now, esrId: reworkEsrId,
       requirementIds: [rwReqId], contentionIds: [...rd.reworkContentionIds], requiredDbqIds: clonedDbqs,
       examinerId: firstOrigExam?.examinerId ?? origAppt?.examinerId ?? 'exam-001',
-      appointmentIds: [rwApptId], diagnosticOrderIds: [], status: 'awaiting-clinical-review',
+      appointmentIds: [rwApptId], diagnosticOrderIds: [], status: 'completed',
     };
     for (const rwCid of rd.reworkContentionIds) {
       if (next.contentionsById[rwCid]) {
         next.contentionsById[rwCid] = update(next.contentionsById[rwCid], { status: 'approved-for-exam', examinationRequirementIds: [rwReqId] }, now);
+      }
+    }
+  } else if (decision.route === 'additional-exam' || decision.route === 'additional-exam-deferred') {
+    // 2. "Additional examination required" reopens Stage 3 (Scheduling) for the affected contention instead of a dead-end deferred workflow.
+    const origDbqs = rd.affectedDbqIds.map(id => state.dbqsById[id]).filter(Boolean);
+    const formTypes = [...new Set(origDbqs.map(d => d.formType))];
+    const rwReqId = `req-sched-${reworkEsrId}`;
+    const rwExamId = `exam-sched-${reworkEsrId}`;
+
+    next.examinationRequirementsById[rwReqId] = {
+      id: rwReqId, version: 1, createdAt: now, updatedAt: now, esrId: reworkEsrId,
+      contentionIds: [...rd.reworkContentionIds], title: `Additional Examination (${rd.reworkCategory})`,
+      examinationType: formTypes[0] ?? 'Additional Examination',
+      requiredSpecialties: [], requiredCredentials: [], permittedModalities: ['in-person', 'tele-c-and-p'],
+      requestedDbqTypes: formTypes.length ? formTypes : ['General Medical DBQ'],
+      requestedDiagnostics: [], selectedModality: 'in-person',
+      dbqIds: [], diagnosticOrderIds: [], status: 'approved',
+      reviewerRationale: `Additional examination requested by VA: ${rd.vaSpecialInstructions}`,
+    };
+
+    next.examinationsById[rwExamId] = {
+      id: rwExamId, version: 1, createdAt: now, updatedAt: now, esrId: reworkEsrId,
+      requirementIds: [rwReqId], contentionIds: [...rd.reworkContentionIds], requiredDbqIds: [],
+      appointmentIds: [], diagnosticOrderIds: [], status: 'awaiting-scheduling',
+    };
+
+    for (const rwCid of rd.reworkContentionIds) {
+      if (next.contentionsById[rwCid]) {
+        next.contentionsById[rwCid] = update(next.contentionsById[rwCid], {
+          status: 'approved-for-exam',
+          examinationRequirementIds: [rwReqId],
+          simulatedDisposition: 'new-exam-requested',
+          simulatedDispositionNote: rd.vaSpecialInstructions,
+        }, now);
       }
     }
   } else if (decision.route === 'technical-delivery-issue') {

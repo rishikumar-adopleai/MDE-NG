@@ -58,7 +58,7 @@ export function fromDirectoryInput(files: File[]): IntakeFolder {
     }
     tree.get(key)!.push({name: file.name, read: async () => file});
   }
-  if (roots.size !== 1) throw new Error('Choose one parent folder, then select the claimant folders in Intake.');
+  if (roots.size !== 1) throw new Error('Choose one claimant folder or drop separate claimant folders into Intake.');
   const [name] = roots;
   return {name, children: async () => tree.get(name) ?? []};
 }

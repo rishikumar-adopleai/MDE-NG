@@ -57,7 +57,7 @@ test('one claimant folder can contain nested files; missing or mixed directory r
   const group = await readClaimantFolder(fromDirectoryInput(['Only/nested/esr.xml','Only/evidence/scan.pdf'].map(path => directoryFile(path))));
   assert.deepEqual(group.files.map(file => file.name), ['esr.xml', 'scan.pdf']);
   assert.throws(() => fromDirectoryInput([new File(['x'], 'scan.pdf')]), /Folder paths/);
-  assert.throws(() => fromDirectoryInput([directoryFile('A/esr.xml'), directoryFile('B/esr.xml')]), /one parent/);
+  assert.throws(() => fromDirectoryInput([directoryFile('A/esr.xml'), directoryFile('B/esr.xml')]), /one claimant folder/);
 });
 
 test('native folder browsing does not read unselected claimants, root notes, or hidden files', async () => {

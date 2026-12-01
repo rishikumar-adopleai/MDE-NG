@@ -44,7 +44,7 @@ export function ReadOnlyStageQueue({ stage, state, rows, selectedId, filters, ac
               onSelect(item.id);
               if (open) { setOpen(false); requestAnimationFrame(() => detail.current?.focus()); }
             }}>
-              <span className="intake-queue-row-main"><strong>{item.name}</strong><small>{item.id}</small><small>{item.state}</small></span>
+              <span className="intake-queue-row-main"><strong>{item.name}</strong><small>{item.claim}</small><small>{item.state}</small></span>
             </button>
           </li>)}</ul>
         </div>

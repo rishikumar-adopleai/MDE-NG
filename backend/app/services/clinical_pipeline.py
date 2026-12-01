@@ -288,7 +288,7 @@ def _normalize_clinical_fields(state: ClinicalGraphState) -> dict[str, Any]:
                 "remarks": parsed.remarks or extracted.get("remarks", ""),
             }
         except Exception as exc:
-            logger.warning("Stage 4 LLM extraction fallback to deterministic parser: %s", exc)
+            logger.warning("Stage 4 extraction used the deterministic fallback (%s).", type(exc).__name__)
 
     return {
         "extracted_values": extracted,
@@ -516,7 +516,7 @@ def _generate_ai_medical_review(state: ClinicalGraphState) -> dict[str, Any]:
                 },
             }
         except Exception as exc:
-            logger.warning("Stage 4 LLM medical review fallback: %s", exc)
+            logger.warning("Stage 4 medical review used the deterministic fallback (%s).", type(exc).__name__)
 
     # Deterministic template fallback
     findings_preview = str(values.get("findings") or "Examination findings recorded.").strip()
@@ -662,7 +662,9 @@ def run_clinical_pipeline(
         "uploaded_diagnostic_files": uploaded_diagnostic_files or [],
         "allow_llm": allow_llm,
     }
-    return _CLINICAL_GRAPH.invoke(initial)
+    from app.security.privacy_model import invoke_private
+
+    return invoke_private(_CLINICAL_GRAPH, initial)
 
 
 def ensure_clinical_records_for_exam(state: dict, exam: dict, req: dict, now: str) -> list[str]:
@@ -781,6 +783,7 @@ def with_clinical_view(state: dict) -> dict:
     """Attach case-grouped Stage 4 Clinical Evaluation summary without bloating persisted snapshot."""
     cases_by_esr: dict[str, dict[str, Any]] = {}
     queue_ids: list[str] = []
+    stage_entry_at_by_esr: dict[str, str] = {}
 
     for work in (state.get("workItemsById") or {}).values():
         if work.get("stage") != "Clinical Evaluation" or work.get("status") == "cancelled":
@@ -792,6 +795,10 @@ def with_clinical_view(state: dict) -> dict:
         esr = (state.get("esrsById") or {}).get(esr_id)
         if not esr:
             continue
+        work_created_at = str(work.get("createdAt") or "")
+        current_entry_at = stage_entry_at_by_esr.get(esr_id, "")
+        if esr_id not in stage_entry_at_by_esr or (work_created_at and work_created_at < current_entry_at):
+            stage_entry_at_by_esr[esr_id] = work_created_at
         if esr_id not in cases_by_esr:
             vet = (state.get("veteransById") or {}).get(esr.get("veteranId")) or {}
             dossier = (state.get("triageDossiersByEsrId") or {}).get(esr_id) or {}
@@ -814,6 +821,10 @@ def with_clinical_view(state: dict) -> dict:
         if dbq.get("signedVersionId") and dbq.get("signedVersionId") == dbq.get("currentVersionId"):
             case["signedCount"] += 1
 
+    queue_ids.sort(
+        key=lambda esr_id: (stage_entry_at_by_esr.get(esr_id, ""), esr_id),
+        reverse=True,
+    )
     return {
         **state,
         "clinical": {

@@ -437,6 +437,18 @@
 .stage-records > li { border: 1px solid var(--intake-line); border-radius: 8px; padding: 9px 11px; overflow-wrap: anywhere; font-size: 13px; }
 .stage-records small { color: var(--intake-muted); }
 .stage-records p { margin: 5px 0 0; white-space: pre-wrap; }
+
+.clinical-review-draft-panel { padding: 13px 16px; border: 1px solid var(--intake-line); border-radius: 10px; background: #f8fbf9; }
+.clinical-review-points-group { margin-top: 13px; padding-top: 11px; border-top: 1px solid var(--intake-line); }
+.clinical-review-points-group:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
+.clinical-review-points-group > b { display: block; color: var(--intake-ink); font-size: 13px; }
+.clinical-review-point-list { margin: 7px 0 0; padding-left: 21px; color: var(--intake-ink); line-height: 1.6; }
+.clinical-review-point-list > li { padding: 2px 0 2px 3px; font-size: 13px; }
+.clinical-review-point-list > li::marker { color: var(--intake-accent); }
+.clinical-review-evidence-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.clinical-review-evidence-button { display: inline-flex; align-items: center; gap: 7px; min-height: 36px; padding: 7px 11px; border: 1px solid var(--intake-line); border-radius: 8px; background: #fff; color: var(--intake-accent); font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; }
+.clinical-review-evidence-button:hover { background: #f1f8f5; border-color: var(--intake-accent); }
+.clinical-review-evidence-button:focus-visible { outline: 3px solid #1c796c55; outline-offset: 2px; }
 .stage-card-header { display: flex; align-items: baseline; gap: 7px; justify-content: space-between; flex-wrap: wrap; }
 .stage-required { color: var(--intake-accent); font-weight: 700; }
 @media (max-width:760px) { .operations-page .intake-queue-list { max-height: 276px; } }

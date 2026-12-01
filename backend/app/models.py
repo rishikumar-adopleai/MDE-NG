@@ -35,6 +35,28 @@ class ReferenceFile(Base):
     content: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
 
 
+class DocumentOriginal(Base):
+    """One immutable original per server-generated document version."""
+
+    __tablename__ = "security_document_originals"
+
+    document_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    esr_id: Mapped[str] = mapped_column(String(80), index=True)
+    organization_id: Mapped[str] = mapped_column(String(80))
+    uploaded_by: Mapped[str] = mapped_column(String(100))
+    uploaded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    inspected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    display_filename: Mapped[str] = mapped_column(String(150))
+    file_format: Mapped[str] = mapped_column(String(10))
+    size: Mapped[int] = mapped_column(Integer)
+    sha256: Mapped[str] = mapped_column(String(64))
+    scan_status: Mapped[str] = mapped_column(String(24))
+    scanner_engine: Mapped[str] = mapped_column(String(80))
+    scanner_signatures: Mapped[str] = mapped_column(String(80))
+    policy_version: Mapped[str] = mapped_column(String(24))
+    content: Mapped[bytes] = mapped_column(LargeBinary)
+
+
 class AuditEvent(Base):
     __tablename__ = "audit_events"
 
@@ -67,6 +89,80 @@ class IdempotencyRecord(Base):
     key: Mapped[str] = mapped_column(String(160), primary_key=True)
     response_json: Mapped[dict[str, Any]] = mapped_column(JsonType, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
+
+
+class Organization(Base):
+    __tablename__ = "security_organizations"
+
+    organization_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    active: Mapped[bool] = mapped_column(Integer, nullable=False, default=1)
+
+
+class StaffOrganizationMembership(Base):
+    __tablename__ = "security_staff_organizations"
+    __table_args__ = (Index("ix_security_staff_org_user", "account_id", "active"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    account_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    organization_id: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    active: Mapped[bool] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
+
+
+class CaseAccessGrant(Base):
+    __tablename__ = "security_case_grants"
+    __table_args__ = (
+        Index("ix_security_case_grants_actor_case", "account_id", "esr_id", "active"),
+        Index("ix_security_case_grants_org_case", "organization_id", "esr_id", "active"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    account_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    esr_id: Mapped[str] = mapped_column(String(80), nullable=False)
+    organization_id: Mapped[str] = mapped_column(String(80), nullable=False)
+    granted_by: Mapped[str] = mapped_column(String(100), nullable=False)
+    active: Mapped[bool] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
+
+
+class CaseOrganization(Base):
+    __tablename__ = "security_case_organizations"
+
+    esr_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    organization_id: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    assigned_by: Mapped[str] = mapped_column(String(100), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc, nullable=False)
+
+
+class VAOrganizationScope(Base):
+    __tablename__ = "security_va_organization_scopes"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    account_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    organization_id: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    granted_by: Mapped[str] = mapped_column(String(100), nullable=False)
+    active: Mapped[bool] = mapped_column(Integer, nullable=False, default=1)
+
+
+class ClaimantIdentityBinding(Base):
+    __tablename__ = "security_claimant_bindings"
+
+    account_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    veteran_record_id: Mapped[str] = mapped_column(String(100), nullable=False, unique=True, index=True)
+    verified_by: Mapped[str] = mapped_column(String(100), nullable=False)
+    active: Mapped[bool] = mapped_column(Integer, nullable=False, default=1)
+    verified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
+
+
+class ExaminerIdentityBinding(Base):
+    __tablename__ = "security_examiner_bindings"
+
+    account_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    examiner_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    verified_by: Mapped[str] = mapped_column(String(100), nullable=False)
+    active: Mapped[bool] = mapped_column(Integer, nullable=False, default=1)
+    verified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
 
 
 class Stage3Facility(Base):

@@ -4,7 +4,7 @@ import { ArrowRight, ChevronDown, ChevronUp, ClipboardList, Inbox, Loader2, Sear
 import { useWorkspace, type CommandResult } from '../context/WorkspaceContext';
 import { getWorkItemsByStage } from '../domain/selectors';
 import type { StageKey, WorkItem } from '../domain/model';
-import { caseStateTone, formatStatus, formatWorkspaceCopy, practiceCaseLabel } from './presentation';
+import { caseIdentity, caseStateTone, formatStatus, formatWorkspaceCopy } from './presentation';
 import { Status } from './shared';
 import { StageAIReview } from './StageAIReview';
 import { StageHeading } from './StageHeading';
@@ -162,8 +162,8 @@ function StackedWorkCard<T>({
   );
 }
 
-export function StageWorkbench<T>({ stage, description, title, query, onQueryChange, filters, activeFilter, onFilterChange, visibleIds, selectedId, selectedEntityId, onSelect, onReset, handoff, render }: StageProps & {
-  stage: StageKey; title: string; description: string; handoff?: ReactNode; render: (detail: T, item: WorkItem) => ReactNode;
+export function StageWorkbench<T>({ stage, description, showHeading = true, title, query, onQueryChange, filters, activeFilter, onFilterChange, visibleIds, selectedId, selectedEntityId, onSelect, onReset, handoff, render }: StageProps & {
+  stage: StageKey; title: string; description?: string; showHeading?: boolean; handoff?: ReactNode; render: (detail: T, item: WorkItem) => ReactNode;
 }) {
   const { state } = useWorkspace();
   const [open, setOpen] = useState(false);
@@ -185,21 +185,7 @@ export function StageWorkbench<T>({ stage, description, title, query, onQueryCha
     let grp = groupsByEsr.get(item.esrId);
     if (!grp) {
       const esr = state?.esrsById[item.esrId];
-      const vet = esr ? state?.veteransById[esr.veteranId] : undefined;
-      const claimantName = vet?.displayName || item.esrId;
-      const initials =
-        vet?.initials ||
-        claimantName
-          .split(/\s+/)
-          .filter(Boolean)
-          .slice(0, 2)
-          .map(w => w[0]?.toUpperCase() ?? '')
-          .join('') ||
-        'VA';
-      const baseIdentifier = vet?.claimIdentifier || esr?.sourceReference || practiceCaseLabel(esr) || item.esrId;
-      const claimIdentifier = esr?.esrType === 'rework'
-        ? `${baseIdentifier} · Rework #${esr.reworkDetails?.reworkSequence ?? 1}`
-        : baseIdentifier;
+      const { name: claimantName, initials, reference: claimIdentifier } = caseIdentity(state, item.esrId);
       grp = {
         esrId: item.esrId,
         claimantName,
@@ -248,7 +234,7 @@ export function StageWorkbench<T>({ stage, description, title, query, onQueryCha
   const queueList = useQueueRows(activeGroup?.esrId, open, `${activeFilter}:${query}`);
   const heading = useRef<HTMLHeadingElement>(null);
   return <div className="intake-page operations-page queue-workbench">
-    <StageHeading stage={stage} description={description} />
+    {showHeading && <StageHeading stage={stage} description={description} />}
     {handoff}
     <div className="intake-board">
       <aside className="intake-queue-card" aria-labelledby="stage-queue-heading">

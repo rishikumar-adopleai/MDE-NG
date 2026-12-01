@@ -14,79 +14,24 @@ import unittest
 from uuid import uuid4
 
 from fastapi import HTTPException
+from scheduling_fixtures import scheduling_workspace
 from sqlalchemy import select
 
-from app.core.database import Base, SessionLocal, engine
-from app.models import AuditEvent, Stage3Examiner, Stage3Facility, Stage3TimeSlot
-from app.services.intake_store import get_state, touch
+from app.models import AuditEvent, Stage3TimeSlot
 from app.services.scheduling import (
     apply_scheduling_command,
-    ensure_stage3_directory_seeded,
     find_coordinated_scheduling_matches,
     find_scheduling_matches,
     resolve_veteran_location,
-    with_scheduling_view,
 )
 
 
 class Stage3ScenarioTests(unittest.TestCase):
     def setUp(self):
-        Base.metadata.create_all(engine)
-        self.db = SessionLocal()
-        ensure_stage3_directory_seeded(self.db)
-        self.state = get_state(self.db)
-        self.esr_id = next(iter(self.state.get("esrsById", {}).keys()), "esr-local-test")
-        if self.esr_id not in self.state.get("esrsById", {}):
-            self.state["esrsById"][self.esr_id] = {
-                "id": self.esr_id, "veteranId": "vet-test-1", "contentionIds": ["c1", "c2", "c3"],
-                "status": "in-progress", "priority": "routine",
-            }
-            self.state["veteransById"]["vet-test-1"] = {
-                "id": "vet-test-1", "fullName": "Test Veteran", "city": "Columbus", "stateCode": "OH", "postalCode": "43215"
-            }
-
-    def tearDown(self):
-        self.db.close()
-
-    def _reset_esr_requirements(self):
-        """Reset test ESR requirements to unheld 'approved' status."""
-        esr = self.state["esrsById"][self.esr_id]
-        veteran = self.state["veteransById"].setdefault(esr["veteranId"], {
-            "id": esr["veteranId"], "fullName": "Morgan Q Demo", "city": "Columbus", "stateCode": "OH", "postalCode": "43215"
-        })
-        veteran["postalCode"] = "43215"
-        veteran["stateCode"] = "OH"
-        veteran["city"] = "Columbus"
-
-        specs = [
-            ("req-test-1", "Knee and Lower Leg", "Orthopedics / Musculoskeletal", "in-person", ["Knee and Lower Leg Conditions DBQ"]),
-            ("req-test-2", "Hearing Loss and Tinnitus", "Audiology", "in-person", ["Hearing Loss and Tinnitus DBQ"]),
-            ("req-test-3", "General Medical", "General Medicine", "in-person", ["General Medical DBQ"]),
-        ]
-        self.state["examinationRequirementsById"] = {
-            rid: r for rid, r in self.state.get("examinationRequirementsById", {}).items()
-            if r.get("esrId") != self.esr_id
-        }
-        for req_id, title, spec, mod, dbqs in specs:
-            self.state["examinationRequirementsById"][req_id] = {
-                "id": req_id, "esrId": self.esr_id, "title": title, "status": "approved",
-                "examinationType": title, "requiredSpecialties": [spec], "requiredCredentials": ["MD / DO", "AuD"],
-                "selectedModality": mod, "requestedDbqTypes": dbqs, "requestedDiagnostics": [],
-            }
-
-        for r in self.state.get("examinationRequirementsById", {}).values():
-            if r.get("esrId") == self.esr_id:
-                r["status"] = "approved"
-                r.pop("appointmentId", None)
-        self.state["appointmentsById"] = {
-            aid: a for aid, a in self.state.get("appointmentsById", {}).items()
-            if a.get("esrId") != self.esr_id
-        }
+        self.db, self.state, self.esr_id = self.enterContext(scheduling_workspace())
 
     def test_scenario_1_multi_specialty_coordinated_visit(self):
         """Scenario 1: Multi-Specialty Coordinated Single-Visit (RFP 5.2.2)."""
-        self._reset_esr_requirements()
-
         res = find_coordinated_scheduling_matches(self.db, self.state, self.esr_id)
         self.assertEqual(res["totalPendingCount"], 3)
         self.assertTrue(len(res["packages"]) > 0)
@@ -138,8 +83,6 @@ class Stage3ScenarioTests(unittest.TestCase):
 
     def test_scenario_2_veteran_declines_hold_with_reason(self):
         """Scenario 2: Veteran declines one exam in the package; cancellation releases slot and audits reason."""
-        self._reset_esr_requirements()
-
         # Hold a coordinated package first
         res = find_coordinated_scheduling_matches(self.db, self.state, self.esr_id)
         pkg = res["packages"][0]
@@ -195,8 +138,6 @@ class Stage3ScenarioTests(unittest.TestCase):
 
     def test_scenario_3_outreach_limits_and_stage4_confirmation(self):
         """Scenario 3: 2-attempt outreach limit enforcement and final confirmation to Stage 4."""
-        self._reset_esr_requirements()
-
         # Hold single requirement
         req = next(r for r in self.state["examinationRequirementsById"].values() if r["esrId"] == self.esr_id)
         matches = find_scheduling_matches(self.db, self.state, [req["id"]])
@@ -243,7 +184,7 @@ class Stage3ScenarioTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 422)
 
         # Confirm appointment -> locks slot to 'booked' and releases to Stage 4
-        conf_out = apply_scheduling_command(
+        apply_scheduling_command(
             self.db, self.state, "confirmAppointment", [appt_id], "scheduler-test"
         )
         appt = self.state["appointmentsById"][appt_id]
@@ -258,64 +199,54 @@ class Stage3ScenarioTests(unittest.TestCase):
 
     def test_scenario_4_travel_distance_limit_and_consent(self):
         """Scenario 4: Strict travel limit enforcement; over-limit facility requires express Veteran consent."""
-        self._reset_esr_requirements()
-
         esr = self.state["esrsById"][self.esr_id]
-        veteran = self.state["veteransById"][esr["veteranId"]]
         # Set a tight 10-mile travel limit on ESR
         esr["travelLimitMiles"] = 10
 
-        req = next(r for r in self.state["examinationRequirementsById"].values() if r["esrId"] == self.esr_id)
-        matches = find_scheduling_matches(self.db, self.state, [req["id"]])
-        
-        # Pick a facility that is beyond 10 miles
-        far_fac = next((f for f in matches["facilities"] if f["distanceMiles"] and f["distanceMiles"] > 10), None)
-        if far_fac:
-            self.assertFalse(far_fac["withinTravelLimit"])
-            far_matches = find_scheduling_matches(self.db, self.state, [req["id"]], facility_id=far_fac["facilityId"])
-            if far_matches["validDoctors"]:
-                doc = far_matches["validDoctors"][0]
-                slot = doc["slots"][0]
-                hold_out = apply_scheduling_command(
-                    self.db, self.state, "holdAppointment",
-                    [req["id"], doc["examinerId"], slot], "scheduler-test"
-                )
-                appt_id = hold_out["value"]["entityId"]
+        req = next(iter(self.state["examinationRequirementsById"].values()))
+        matches = find_scheduling_matches(
+            self.db, self.state, [req["id"]], facility_id="fixture-far",
+        )
+        far_fac = next(f for f in matches["facilities"] if f["facilityId"] == "fixture-far")
+        self.assertGreater(far_fac["distanceMiles"], 10)
+        self.assertFalse(far_fac["withinTravelLimit"])
+        doc = matches["validDoctors"][0]
+        slot = doc["slots"][0]
+        self.assertEqual(slot["facilityId"], far_fac["facilityId"])
+        hold_out = apply_scheduling_command(
+            self.db, self.state, "holdAppointment", [req["id"], doc["examinerId"], slot],
+            "scheduler-test",
+        )
+        appt_id = hold_out["value"]["entityId"]
+        apply_scheduling_command(
+            self.db, self.state, "recordOutreach",
+            [self.esr_id, appt_id, "phone", "answered", "Veteran answered"], "scheduler-test",
+        )
 
-                # Log confirmation outreach
-                apply_scheduling_command(
-                    self.db, self.state, "recordOutreach",
-                    [self.esr_id, appt_id, "phone", "answered", "Veteran answered"], "scheduler-test"
-                )
+        with self.assertRaises(HTTPException) as ctx:
+            apply_scheduling_command(
+                self.db, self.state, "confirmAppointment", [appt_id], "scheduler-test",
+            )
+        self.assertEqual(ctx.exception.status_code, 422)
+        self.assertIn("exceeds 10 mi limit", ctx.exception.detail)
 
-                # Attempting to confirm without travel consent fails 422
-                with self.assertRaises(HTTPException) as ctx:
-                    apply_scheduling_command(self.db, self.state, "confirmAppointment", [appt_id], "scheduler-test")
-                self.assertEqual(ctx.exception.status_code, 422)
-                self.assertIn("exceeds 10 mi limit", ctx.exception.detail)
-
-                # Record express consent in logistics
-                apply_scheduling_command(
-                    self.db, self.state, "recordAppointmentLogistics",
-                    [appt_id, {"consentStatus": "approved", "notes": "Veteran consented to drive 15 miles"}],
-                    "scheduler-test"
-                )
-
-                # Now confirmation succeeds
-                conf_out = apply_scheduling_command(
-                    self.db, self.state, "confirmAppointment", [appt_id], "scheduler-test"
-                )
-                self.assertEqual(self.state["appointmentsById"][appt_id]["status"], "confirmed-locally")
+        apply_scheduling_command(
+            self.db, self.state, "recordAppointmentLogistics",
+            [appt_id, {"consentStatus": "approved", "notes": "Veteran consented to the trip"}],
+            "scheduler-test",
+        )
+        apply_scheduling_command(
+            self.db, self.state, "confirmAppointment", [appt_id], "scheduler-test",
+        )
+        self.assertEqual(self.state["appointmentsById"][appt_id]["status"], "confirmed-locally")
 
     def test_scenario_5_unverified_location_protection(self):
         """Scenario 5: Unverified location blocks confirmation until enriched with valid ZIP."""
-        self._reset_esr_requirements()
-
         esr = self.state["esrsById"][self.esr_id]
         veteran = self.state["veteransById"][esr["veteranId"]]
-        orig_zip = veteran.get("postalCode", "")
 
-        # Temporarily clear ZIP to simulate unverified location
+        veteran.pop("latitude")
+        veteran.pop("longitude")
         veteran["postalCode"] = ""
         loc = resolve_veteran_location(veteran, esr)
         self.assertEqual(loc["precision"], "unknown")
@@ -341,15 +272,11 @@ class Stage3ScenarioTests(unittest.TestCase):
         loc_after = resolve_veteran_location(veteran, esr)
         self.assertNotEqual(loc_after["precision"], "unknown")
 
-        # Restore original ZIP
-        veteran["postalCode"] = orig_zip
-
     def test_scenario_6_same_specialty_appointment_bundling(self):
         """Scenario 6: Same-specialty DBQ bundling into single appointment (GAO-23-105787 Tier 1)."""
         # Create 2 mock requirements sharing the exact same specialty (Orthopedics)
         req_a_id = f"req-mock-{uuid4().hex[:8]}"
         req_b_id = f"req-mock-{uuid4().hex[:8]}"
-        now = "2026-11-26T12:00:00Z"
 
         self.state["examinationRequirementsById"][req_a_id] = {
             "id": req_a_id, "esrId": self.esr_id, "examinationType": "Left Knee Condition",

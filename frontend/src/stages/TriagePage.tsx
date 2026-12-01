@@ -34,7 +34,7 @@ import { EvidenceBrief, buildEvidenceBrief } from './EvidenceBrief';
 import { StageHeading } from './StageHeading';
 import { RecordHeader } from './RecordHeader';
 import { resultEntityId } from './StageWorkbench';
-import { documentName, formatCategory, practiceCaseLabel } from './presentation';
+import { caseIdentity, documentName, formatCategory, practiceCaseLabel } from './presentation';
 import { Status } from './shared';
 
 function previewSummaryText(text: string, maxChars = 300): string {
@@ -49,25 +49,58 @@ function previewSummaryText(text: string, maxChars = 300): string {
   return `${(wordEnd > 40 ? slice.slice(0, wordEnd) : slice).trimEnd()}…`;
 }
 
+function summaryPoints(text: string): string[] {
+  return text
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(/(?<=[.!?])\s+(?=[A-Z0-9?"'])/u)
+    .map(point => point.replace(/^[-?*]\s*/, '').trim())
+    .filter(Boolean);
+}
+
 function ExpandableSummary({
   text,
   className,
   maxChars = 300,
+  prioritizePoints = false,
 }: {
   text: string;
   className: string;
   maxChars?: number;
+  prioritizePoints?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
   const trimmed = text.trim();
+  const points = prioritizePoints ? summaryPoints(trimmed) : [];
   const isLong = trimmed.length > maxChars + 40;
   const shownText = !isLong || expanded ? trimmed : previewSummaryText(trimmed, maxChars);
+  let visiblePointCount = 0;
+  let previewLength = 0;
+  while (visiblePointCount < points.length && (visiblePointCount === 0 || previewLength < maxChars)) {
+    previewLength += points[visiblePointCount].length;
+    visiblePointCount += 1;
+  }
+  const shownPoints = expanded ? points : points.slice(0, visiblePointCount);
 
   return (
     <div>
-      <p className={className} style={{ whiteSpace: 'pre-line', marginBottom: isLong ? '6px' : undefined }}>
-        {shownText}
-      </p>
+      {prioritizePoints && points.length > 0 ? (
+        <div className="triage-summary-points">
+          <div className="triage-summary-priority">
+            <span>Priority summary</span>
+            <p className={className}>{points[0]}</p>
+          </div>
+          {shownPoints.length > 1 && (
+            <ul className={className}>
+              {shownPoints.slice(1).map((point, index) => <li key={`${index}-${point}`}>{point}</li>)}
+            </ul>
+          )}
+        </div>
+      ) : (
+        <p className={className} style={{ whiteSpace: 'pre-line', marginBottom: isLong ? '6px' : undefined }}>
+          {shownText}
+        </p>
+      )}
       {isLong && (
         <button
           type="button"
@@ -79,7 +112,7 @@ function ExpandableSummary({
             size={15}
             style={{ transform: expanded ? 'rotate(180deg)' : 'none', transition: 'transform 0.15s' }}
           />
-          {expanded ? 'Show less' : 'View more'}
+          {expanded ? 'Show less' : 'View all points'}
         </button>
       )}
     </div>
@@ -90,10 +123,12 @@ type QueueFilter = 'all' | 'exception' | 'review' | 'ready';
 type ExamChoice = TriageWorkspaceView['examChoices'][number];
 export type SourceTarget = {
   documentId?: string;
+  esrId?: string;
   documentTitle: string;
   pageNumber?: number;
   citationLabel: string;
   fallbackExcerpt?: string;
+  pages?: { page: number; text: string }[];
 };
 
 type GroupedCitation = {
@@ -189,22 +224,25 @@ export function SourceDrawer({
 }) {
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const parsed = parseCitationLabel(target.citationLabel);
-  const matchedDoc =
-    documents.find(d => d.id === target.documentId) ??
-    documents.find(
+  const matchedDoc = target.documentId
+    ? documents.find(d => d.id === target.documentId)
+    : documents.find(
       d =>
-        d.title.toLowerCase().includes(parsed.title.toLowerCase()) ||
-        d.sourceReference.toLowerCase().includes(parsed.title.toLowerCase()),
+        parsed.title && (d.title.toLowerCase() === parsed.title.toLowerCase() ||
+        d.sourceReference.toLowerCase() === parsed.title.toLowerCase()),
     );
+  const available = matchedDoc !== undefined && matchedDoc.security?.status !== 'unavailable';
 
   const processingAny = matchedDoc?.processing as
     | (NonNullable<EvidenceDocument['processing']> & { allPages?: { page: number; text: string }[] })
     | undefined;
-  const pages = processingAny?.allPages?.length
+  const documentPages = processingAny?.allPages?.length
     ? processingAny.allPages
     : processingAny?.sources?.length
       ? processingAny.sources
       : matchedDoc?.syntheticExcerpts?.map(e => ({ page: e.pageNumber, text: e.text })) ?? [];
+
+  const pages = available ? documentPages : [];
 
   const [activePage, setActivePage] = useState<number>(target.pageNumber ?? parsed.page ?? pages[0]?.page ?? 1);
 
@@ -213,16 +251,19 @@ export function SourceDrawer({
   }, [target.citationLabel, target.pageNumber, parsed.page]);
 
   useEffect(() => {
+    if (!available) { onClose(); return; }
     closeBtnRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [available, onClose]);
 
-  const currentPageEntry = pages.find(p => p.page === activePage) ?? pages[0];
-  const displayText = currentPageEntry?.text || target.fallbackExcerpt || 'Extracted page text is unavailable for this citation.';
+  const currentPageEntry = pages.find(p => p.page === activePage);
+  const displayText = currentPageEntry?.text || 'Extracted page text is unavailable for this citation.';
+
+  if (!available) return null;
 
   return (
     <div className="triage-drawer-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}>
@@ -253,7 +294,7 @@ export function SourceDrawer({
               <button
                 key={p.page}
                 type="button"
-                className={`triage-page-chip${p.page === (currentPageEntry?.page ?? activePage) ? ' is-active' : ''}`}
+                className={`triage-page-chip${p.page === activePage ? ' is-active' : ''}`}
                 onClick={() => setActivePage(p.page)}
               >
                 p. {p.page}
@@ -308,6 +349,9 @@ function ContentionPlanningCard({
   const approvedReq = entry.approvedRequirement;
   const isApproved = entry.status === 'approved-for-exam';
   const activeBusyAction = busyTriageByContention[entry.contentionId];
+  const anotherApprovalInProgress = Object.entries(busyTriageByContention).some(
+    ([contentionId, action]) => contentionId !== entry.contentionId && action === 'approve',
+  );
 
   const basePlan: TriagePlan = row?.initialPlan ?? {
     examCode: dossier?.examSuggestion?.examCode || '',
@@ -331,7 +375,7 @@ function ContentionPlanningCard({
   const [localBusy, setLocalBusy] = useState(false);
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
-  const busy = Boolean(localBusy || activeBusyAction);
+  const busy = Boolean(localBusy || activeBusyAction || anotherApprovalInProgress);
   const cardMountedRef = useRef(true);
   useEffect(() => {
     cardMountedRef.current = true;
@@ -361,13 +405,13 @@ function ContentionPlanningCard({
   const selectedModalityReason = plan.modality ? rulesEval?.modalityEligibilityReasons?.[plan.modality] : '';
   const canApprove = Boolean(
     choice &&
-      row?.readableEvidence &&
-      plan.modality &&
-      permittedForExam.includes(plan.modality as Modality) &&
-      plan.dbqs.length > 0 &&
-      (plan.examCode === 'dynamic' || !choice.primaryDbq || plan.dbqs.includes(choice.primaryDbq)) &&
-      !isRuleUnverified &&
-      plan.rationale.trim(),
+    row?.readableEvidence &&
+    plan.modality &&
+    permittedForExam.includes(plan.modality as Modality) &&
+    plan.dbqs.length > 0 &&
+    (plan.examCode === 'dynamic' || !choice.primaryDbq || plan.dbqs.includes(choice.primaryDbq)) &&
+    !isRuleUnverified &&
+    plan.rationale.trim(),
   );
 
   const changeValues = (field: 'dbqs' | 'diagnostics', value: string, selected: boolean) => {
@@ -709,6 +753,11 @@ function ContentionPlanningCard({
         </div>
       ) : (
         <div className="triage-plan-section">
+          {anotherApprovalInProgress && (
+            <p className="triage-approval-lock" role="status">
+              Another examination plan is being approved. Wait for it to finish, then approve this condition.
+            </p>
+          )}
           {row?.awaitingResponse ? (
             <div className="triage-clarification-box">
               <h4><MessageSquare size={16} /> <HeadingText>Clarification requested via Prime EMS</HeadingText></h4>
@@ -1213,8 +1262,8 @@ export function TriagePage({
                       }}
                     >
                       <span className="intake-queue-row-main">
-                        <strong>{c.claimantName}</strong>
-                        <small>{c.claimIdentifier} · {c.requestedCount} examination{c.requestedCount === 1 ? '' : 's'}</small>
+                        <strong>{caseIdentity(state, c.esrId).name}</strong>
+                        <small>{caseIdentity(state, c.esrId).reference} · {c.requestedCount} examination{c.requestedCount === 1 ? '' : 's'}</small>
                       </span>
                       {c.distressAlerts.length > 0 ? (
                         <Status text="Urgent Alert" tone="red" />
@@ -1292,215 +1341,213 @@ export function TriagePage({
             })() : (
               <>
 
-            {activeCase.processing.status === 'failed' && (
-              <div className="triage-stale-banner" role="alert">
-                <AlertTriangle size={16} />
-                <div>
-                  <strong><HeadingText>Stage 2 background preparation failed</HeadingText></strong>
-                  <span>{activeCase.processing.error || 'An error occurred while preparing this dossier.'}</span>
-                </div>
-                <button
-                  type="button"
-                  className="intake-secondary"
-                  disabled={isPreparingActive}
-                  onClick={() => void handlePrepareNow(activeCase.esrId, false)}
-                >
-                  Retry analysis
-                </button>
-              </div>
-            )}
-
-            {activePrepareError && activeCase.processing.status !== 'failed' && (
-              <div className="triage-stale-banner" role="alert">
-                <AlertTriangle size={16} />
-                <div>
-                  <strong><HeadingText>Analysis refresh notice</HeadingText></strong>
-                  <span>{activePrepareError}</span>
-                </div>
-              </div>
-            )}
-
-            {activeCase.distressAlerts.length > 0 && (
-              <div className="triage-distress-banner" role="alert">
-                <ShieldAlert size={20} />
-                <div>
-                  <strong><HeadingText>Urgent clinical safety alert</HeadingText> — Staff review required immediately.</strong>
-                  {activeCase.distressAlerts.map((alert, i) => (
-                    <p key={i}>
-                      {alert.documentTitle} (p. {alert.pageNumber}): {alert.reason}
-                    </p>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Section 1: Patient & Case Overview */}
-            <RecordHeader name={activeCase.claimantName} initials={activeCase.initials} headingId="triage-case-title" headingRef={caseHeading}
-              metadata={<>
-                <span>{practiceCaseLabel(activeEsr) ?? activeCase.claimIdentifier}</span>
-                {activeCase.serviceBranch && <span>· {activeCase.serviceBranch}</span>}
-              </>}
-              summary={`${activeCase.benefitProgram} · Priority: ${activeCase.priority}`}
-              actions={<>
-                <Status
-                  text={activeCase.pendingCount === 0 ? 'All Plans Approved' : 'Pending Clinical Review'}
-                  tone={activeCase.pendingCount === 0 ? 'green' : 'amber'}
-                />
-                <button
-                  type="button"
-                  className="intake-secondary"
-                  disabled={isPreparingActive}
-                  onClick={() => void handlePrepareNow(activeCase.esrId, true)}
-                  title="Re-run Medical NLP, code crosswalk, and AI chronological summary"
-                >
-                  <RefreshCw size={14} /> Refresh analysis
-                </button>
-              </>} />
-
-            <div className="triage-kpi-strip">
-              <div className="triage-kpi-box">
-                <span>Requested examinations</span>
-                <strong>{activeCase.requestedCount}</strong>
-              </div>
-              <div className="triage-kpi-box">
-                <span>Approved plans</span>
-                <strong>{activeCase.approvedCount} / {activeCase.requestedCount}</strong>
-              </div>
-              <div className="triage-kpi-box">
-                <span>Pending review</span>
-                <strong>{activeCase.pendingCount}</strong>
-              </div>
-            </div>
-
-            {!!activeCase.programFlags?.programNotices?.length && (
-              <div className="triage-program-notices">
-                {activeCase.programFlags.programNotices.map((notice, idx) => (
-                  <div key={idx} className={`triage-program-notice severity-${notice.severity}`}>
-                    <strong>{notice.rule}</strong>
-                    <p>{notice.text}</p>
+                {activeCase.processing.status === 'failed' && (
+                  <div className="triage-stale-banner" role="alert">
+                    <AlertTriangle size={16} />
+                    <div>
+                      <strong><HeadingText>Stage 2 background preparation failed</HeadingText></strong>
+                      <span>{activeCase.processing.error || 'An error occurred while preparing this dossier.'}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="intake-secondary"
+                      disabled={isPreparingActive}
+                      onClick={() => void handlePrepareNow(activeCase.esrId, false)}
+                    >
+                      Retry analysis
+                    </button>
                   </div>
-                ))}
-              </div>
-            )}
+                )}
 
-            {activeCase.specialInstructions && (
-              <div className="triage-va-instructions" role="region" aria-label="VA Instructions from Intake">
-                <div className="triage-va-header">
-                  <span className="triage-va-title"><strong><HeadingText>VA Request Special Instructions</HeadingText></strong></span>
+                {activePrepareError && activeCase.processing.status !== 'failed' && (
+                  <div className="triage-stale-banner" role="alert">
+                    <AlertTriangle size={16} />
+                    <div>
+                      <strong><HeadingText>Analysis refresh notice</HeadingText></strong>
+                      <span>{activePrepareError}</span>
+                    </div>
+                  </div>
+                )}
+
+                {activeCase.distressAlerts.length > 0 && (
+                  <div className="triage-distress-banner" role="alert">
+                    <ShieldAlert size={20} />
+                    <div>
+                      <strong><HeadingText>Urgent clinical safety alert</HeadingText> — Staff review required immediately.</strong>
+                      {activeCase.distressAlerts.map((alert, i) => (
+                        <p key={i}>
+                          {alert.documentTitle} (p. {alert.pageNumber}): {alert.reason}
+                        </p>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Section 1: Patient & Case Overview */}
+                <RecordHeader name={caseIdentity(state, activeCase.esrId).name} initials={caseIdentity(state, activeCase.esrId).initials} headingId="triage-case-title" headingRef={caseHeading}
+                  metadata={<>
+                    <span>{practiceCaseLabel(activeEsr) ?? caseIdentity(state, activeCase.esrId).reference}</span>
+                    {activeCase.serviceBranch && <span>· {activeCase.serviceBranch}</span>}
+                  </>}
+                  summary={`${activeCase.benefitProgram} · Priority: ${activeCase.priority}`}
+                  actions={<>
+                    <Status
+                      text={activeCase.pendingCount === 0 ? 'All Plans Approved' : 'Pending Clinical Review'}
+                      tone={activeCase.pendingCount === 0 ? 'green' : 'amber'}
+                    />
+                    <button
+                      type="button"
+                      className="intake-secondary"
+                      disabled={isPreparingActive}
+                      onClick={() => void handlePrepareNow(activeCase.esrId, true)}
+                      title="Re-run Medical NLP, code crosswalk, and AI chronological summary"
+                    >
+                      <RefreshCw size={14} /> Refresh analysis
+                    </button>
+                  </>} />
+
+                <div className="triage-kpi-strip">
+                  <div className="triage-kpi-box">
+                    <span>Requested examinations</span>
+                    <strong>{activeCase.requestedCount}</strong>
+                  </div>
+                  <div className="triage-kpi-box">
+                    <span>Approved plans</span>
+                    <strong>{activeCase.approvedCount} / {activeCase.requestedCount}</strong>
+                  </div>
+                  <div className="triage-kpi-box">
+                    <span>Pending review</span>
+                    <strong>{activeCase.pendingCount}</strong>
+                  </div>
                 </div>
-                <p className="triage-va-text">{activeCase.specialInstructions}</p>
-              </div>
-            )}
 
-            {/* Section 2: Clean Medical Summary + Single "Evidence" Toggle Button */}
-            <section className="triage-summary-section" aria-label="Medical Summary">
-              <div className="triage-section-head">
-                <h3><Sparkles size={16} /> <HeadingText>Overall Medical History Summary</HeadingText></h3>
-                <div className="triage-overview-actions">
-                  <span className="triage-provider-tag">
-                    {activeCase.aiProvider && activeCase.aiProvider !== 'local'
-                      ? `AI Summary (${activeCase.aiProvider})`
-                      : 'Verified NLP Chronology'}
-                  </span>
-                  <button
-                    type="button"
-                    className="intake-secondary"
-                    aria-expanded={showCaseEvidence}
-                    onClick={() => setShowCaseEvidence(v => !v)}
-                  >
-                    <FileText size={14} /> {showCaseEvidence ? 'Hide Evidence' : `Evidence (${activeDocs.length})`}
-                  </button>
-                </div>
-              </div>
-              <ExpandableSummary
-                key={`${activeCase.esrId}-overview`}
-                text={activeCase.caseOverview || ''}
-                className="triage-summary-prose"
-              />
-
-              {showCaseEvidence && (
-                <div className="triage-evidence-panel">
-                  <div className="triage-citation-row">
-                    {activeDocs.map(doc => (
-                      <button
-                        key={doc.id}
-                        type="button"
-                        className="triage-citation-chip"
-                        onClick={() =>
-                          setSourceDrawer({
-                            documentId: doc.id,
-                            documentTitle: doc.title,
-                            pageNumber: 1,
-                            citationLabel: `${doc.title} · p. 1`,
-                          })
-                        }
-                      >
-                        <FileText size={13} /> {documentName(doc.title)} ({doc.pageCount} p.)
-                      </button>
+                {!!activeCase.programFlags?.programNotices?.length && (
+                  <div className="triage-program-notices">
+                    {activeCase.programFlags.programNotices.map((notice, idx) => (
+                      <div key={idx} className={`triage-program-notice severity-${notice.severity}`}>
+                        <strong>{notice.rule}</strong>
+                        <p>{notice.text}</p>
+                      </div>
                     ))}
                   </div>
-                </div>
-              )}
+                )}
 
-              <small className="triage-disclaimer">
-                All examination plans require authorized clinical approval · Rules version {activeCase.programFlags?.ruleVersion || 'MDE-NG-RFP-2026.2'}
-              </small>
-            </section>
+                {activeCase.specialInstructions && (
+                  <div className="triage-va-instructions" role="region" aria-label="VA Instructions from Intake">
+                    <div className="triage-va-header">
+                      <span className="triage-va-title"><strong><HeadingText>VA Request Special Instructions</HeadingText></strong></span>
+                    </div>
+                    <p className="triage-va-text">{activeCase.specialInstructions}</p>
+                  </div>
+                )}
 
-            {/* Section 3, 4 & 5: Requested Examinations (Contention Cards) */}
-            <section className="triage-cards-section" aria-label="Requested examinations">
-              <div className="triage-section-head">
-                <h3><ClipboardList size={16} /> <HeadingText>Requested examinations</HeadingText> ({activeCase.contentions.length})</h3>
-              </div>
-              <div className="triage-cards-stack">
-                {activeCase.contentions.map(entry => {
-                  const item = contentionsById[entry.contentionId];
-                  if (!item) return null;
-                  return (
-                    <ContentionPlanningCard
-                      key={entry.contentionId}
-                      entry={entry}
-                      item={item}
-                      choices={triage?.examChoices ?? []}
-                      documents={activeDocs}
-                      isBvaRemand={Boolean(activeCase.programFlags?.isBvaRemand)}
-                      onOpenCitation={setSourceDrawer}
-                      onApproved={(esrId, title, entityId) => {
-                        if (triageMountedRef.current && activeEsrIdRef.current === esrId) {
-                          setApprovedBanner({ esrId, title, entityId });
-                        }
-                      }}
-                      onScheduling={onScheduling}
-                    />
-                  );
-                })}
-              </div>
-            </section>
+                {/* Section 2: Clean Medical Summary + Single "Evidence" Toggle Button */}
+                <section className="triage-summary-section" aria-label="Medical Summary">
+                  <div className="triage-section-head">
+                    <h3><Sparkles size={16} /> <HeadingText>Overall Medical History Summary</HeadingText></h3>
+                    <div className="triage-overview-actions">
 
-            {/* Section 6: Footer Status & Scheduling Handoff */}
-            <footer className="triage-case-footer">
-              <div>
-                <strong>
-                  {activeCase.approvedCount === activeCase.requestedCount
-                    ? 'All requested examination plans approved and sent to Scheduling'
-                    : `${activeCase.approvedCount} of ${activeCase.requestedCount} examination plan(s) approved`}
-                </strong>
-                <small>Each approved plan creates an authorized Stage 3 Scheduling requirement.</small>
-              </div>
-              {activeCase.approvedCount > 0 && (
-                <button
-                  type="button"
-                  className="intake-primary"
-                  onClick={() => onScheduling(activeCase.esrId)}
-                >
-                  Open Stage 3 Scheduling <ArrowRight size={16} />
-                </button>
-              )}
-            </footer>
-          </>
-        )}
-      </section>
-    ) : (
+                      <button
+                        type="button"
+                        className="intake-secondary"
+                        aria-expanded={showCaseEvidence}
+                        onClick={() => setShowCaseEvidence(v => !v)}
+                      >
+                        <FileText size={14} /> {showCaseEvidence ? 'Hide Evidence' : `Evidence (${activeDocs.length})`}
+                      </button>
+                    </div>
+                  </div>
+                  <ExpandableSummary
+                    key={`${activeCase.esrId}-overview`}
+                    text={activeCase.caseOverview || ''}
+                    className="triage-summary-prose"
+                    maxChars={520}
+                    prioritizePoints
+                  />
+
+                  {showCaseEvidence && (
+                    <div className="triage-evidence-panel">
+                      <div className="triage-citation-row">
+                        {activeDocs.map(doc => (
+                          <button
+                            key={doc.id}
+                            type="button"
+                            className="triage-citation-chip"
+                            onClick={() =>
+                              setSourceDrawer({
+                                documentId: doc.id,
+                                documentTitle: doc.title,
+                                pageNumber: 1,
+                                citationLabel: `${doc.title} · p. 1`,
+                              })
+                            }
+                          >
+                            <FileText size={13} /> {documentName(doc.title)} ({doc.pageCount} p.)
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <small className="triage-disclaimer">
+                    All examination plans require authorized clinical approval · Rules version {activeCase.programFlags?.ruleVersion || 'MDE-NG-RFP-2026.2'}
+                  </small>
+                </section>
+
+                {/* Section 3, 4 & 5: Requested Examinations (Contention Cards) */}
+                <section className="triage-cards-section" aria-label="Requested examinations">
+                  <div className="triage-section-head">
+                    <h3><ClipboardList size={16} /> <HeadingText>Requested examinations</HeadingText> ({activeCase.contentions.length})</h3>
+                  </div>
+                  <div className="triage-cards-stack">
+                    {activeCase.contentions.map(entry => {
+                      const item = contentionsById[entry.contentionId];
+                      if (!item) return null;
+                      return (
+                        <ContentionPlanningCard
+                          key={entry.contentionId}
+                          entry={entry}
+                          item={item}
+                          choices={triage?.examChoices ?? []}
+                          documents={activeDocs}
+                          isBvaRemand={Boolean(activeCase.programFlags?.isBvaRemand)}
+                          onOpenCitation={setSourceDrawer}
+                          onApproved={(esrId, title, entityId) => {
+                            if (triageMountedRef.current && activeEsrIdRef.current === esrId) {
+                              setApprovedBanner({ esrId, title, entityId });
+                            }
+                          }}
+                          onScheduling={onScheduling}
+                        />
+                      );
+                    })}
+                  </div>
+                </section>
+
+                {/* Section 6: Footer Status & Scheduling Handoff */}
+                <footer className="triage-case-footer">
+                  <div>
+                    <strong>
+                      {activeCase.approvedCount === activeCase.requestedCount
+                        ? 'All requested examination plans approved and sent to Scheduling'
+                        : `${activeCase.approvedCount} of ${activeCase.requestedCount} examination plan(s) approved`}
+                    </strong>
+                    <small>Each approved plan creates an authorized Stage 3 Scheduling requirement.</small>
+                  </div>
+                  {activeCase.approvedCount > 0 && (
+                    <button
+                      type="button"
+                      className="intake-primary"
+                      onClick={() => onScheduling(activeCase.esrId)}
+                    >
+                      Open Stage 3 Scheduling <ArrowRight size={16} />
+                    </button>
+                  )}
+                </footer>
+              </>
+            )}
+          </section>
+        ) : (
           <section className="intake-case-empty">
             <Inbox size={24} />
             <h2><HeadingText>{visibleCases.length ? 'No case selected' : 'No cases to triage'}</HeadingText></h2>

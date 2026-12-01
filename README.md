@@ -17,10 +17,10 @@ npm --prefix frontend ci
 test -f backend/.env || cp backend/.env.example backend/.env
 ```
 
-For a new checkout, restore the populated SQLite databases into `backend/data/` first (see [database setup](backend/README.md)). Start the API on port **9090** in one terminal.
+For a new checkout, restore the populated SQLite databases into `backend/data/` first. Existing account databases from before Security Layer 2 require a backed-up migration before sign-in. Follow the [account migration instructions](docs/security/SECURITY_LAYER_02.md#account-database-migration), then start the API on port **9090**.
 
 ```sh
-.venv/bin/python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 9090 --reload
+.venv/bin/python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 9090 --reload --no-proxy-headers --no-access-log
 ```
 
 Start Vite in another terminal and open the [Dashboard](http://localhost:5173/dashboard) or the [Intake workspace](http://localhost:5173/intake).
@@ -29,16 +29,16 @@ Start Vite in another terminal and open the [Dashboard](http://localhost:5173/da
 npm --prefix frontend run dev
 ```
 
-Vite forwards `/api/*` unchanged to `http://127.0.0.1:9090`. Set `MDE_API_TARGET` for Vite if the API runs at another address. See the [frontend setup](frontend/README.md) and [backend setup](backend/README.md).
+Vite forwards `/api/*` to `http://127.0.0.1:9090` with the browser's Host and removes unverified forwarding headers. Set `MDE_API_TARGET` if the API runs at another address. See the [frontend setup](frontend/README.md) and [backend setup](backend/README.md).
 
 ### Development accounts
 
-Sign in with an existing account or select **Create an account** to register for the Intake role. Signed-in development users can generate read-only AI reviews across all six stages. Workflow actions follow the assigned role. The server stores accounts and sessions in the local, Git-ignored SQLite database. Passwords are stored as salted hashes. Signing out revokes the session.
+Sign in with an existing account. Account creation defaults to local administrator provisioning. Set `AUTH_REGISTRATION_MODE=self-register` to enable browser signup for the Intake role in a controlled development environment. Workflow actions follow the assigned role. The separate Git-ignored SQLite account store holds salted password verifiers and session digests. Sessions expire after 15 minutes of inactivity or eight hours total by default.
 
-For full access to the six-stage demo, provision a local administrator before registering that email in the browser. Run the following from the repository root. The prompts hide the email and password as you type.
+For full access to the six-stage demo, provision a local administrator from the repository root. The prompts hide the email and password as you type.
 
 ```sh
-.venv/bin/python -m app.provision_account
+.venv/bin/python -m app.provision_account --role admin
 ```
 
 ### Development configuration
@@ -46,13 +46,17 @@ For full access to the six-stage demo, provision a local administrator before re
 | Setting | Behavior |
 | --- | --- |
 | `APP_ENV` | Use `dev` to run the workspace with the bundled source documents. |
-| `DATABASE_URL` | Leave empty to use `backend/data/mde-ng-dev.sqlite3` for workspace records, uploaded documents, and the reference library. |
+| `DATABASE_URL` | In development, use `sqlite:///data/mde-ng-dev.sqlite3` or leave it empty for the same default. Relative SQLite file paths start in `backend/`. |
 | `NODE_BINARY` | Optional override for Node.js 24 or newer. The backend checks its PATH and, in development, project, nvm and npm cache installations. |
-| `AUTH_DATABASE_PATH` | Optional SQLite account database path. Defaults to `backend/data/mde-ng-accounts.sqlite3`. The parent directory must exist. |
-| `SESSION_MINUTES` | Local session lifetime. Defaults to 480 minutes. |
+| `AUTH_DATABASE_PATH` | Optional SQLite account database path. The default is `data/mde-ng-accounts.sqlite3` relative to `backend/`. The parent directory must exist. |
+| `AUTH_REGISTRATION_MODE` | Defaults to `admin-provisioned`. |
+| `AUTH_SESSION_IDLE_TIMEOUT_SECONDS` | Inactivity limit. Defaults to 1,800 seconds (30 minutes). |
+| `AUTH_SESSION_ABSOLUTE_TIMEOUT_SECONDS` | Absolute lifetime. Defaults to the existing `SESSION_MINUTES` value of 480 minutes. |
 | `INTAKE_PROVIDER` | `local` processes readable documents with local rules. `azure-openai` enables model-assisted Intake processing and on-demand reviews across all six stages. |
 
 Use [`backend/.env.example`](backend/.env.example) as the template. Restart FastAPI after changing environment settings. No source folder or external data service is needed for local storage.
+
+See [API and Request Security](docs/security/SECURITY_LAYER_01.md) and [Authentication and Session Security](docs/security/SECURITY_LAYER_02.md) for the remaining security settings and verification commands.
 
 ## Six-stage workflow
 
@@ -112,7 +116,7 @@ The runtime response reports the mode, authentication requirements, simulation a
 
 | Endpoint | Purpose |
 | --- | --- |
-| `POST /api/auth/signup` | Create a local Intake account and start a session. |
+| `POST /api/auth/signup` | Create a local Intake account when development self-registration is explicitly enabled. |
 | `POST /api/auth/login`, `POST /api/auth/logout` | Start or revoke a local session. |
 | `GET /api/workspace` | Fetch persisted workspace records, work queues, and Intake and Triage views. |
 | `GET /api/workspace/work-items/{work_id}` | Load server-derived detail for Scheduling, Clinical Evaluation, Internal QA, and Delivery. |

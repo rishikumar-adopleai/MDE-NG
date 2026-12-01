@@ -12,7 +12,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.core.config import settings
 from app.services.agent_prompts import STAGE2_TRIAGE_REPAIR_PROMPT, STAGE2_TRIAGE_SUMMARIZER_PROMPT
-from app.services.clinical_nlp import extract_facts_for_document, is_clinical_document, search_relevant_evidence
+from app.services.clinical_nlp import (
+    extract_facts_for_document,
+    is_clinical_document,
+    search_relevant_evidence,
+)
 from app.services.intake_processing import (
     DocumentProcessingError,
     azure_review_completion,
@@ -633,10 +637,10 @@ def run_guarded_triage_llm(
             diags = _safe_validation_diagnostics(exc)
             audit["validationDiagnostics"].extend(diags)
             logger.warning(
-                "Stage 2 AI summarizer batch %s/%s validation diagnostics: %s",
+                "Stage 2 AI summarizer batch %s/%s failed schema validation (%s fields).",
                 batch_idx,
                 len(batches),
-                diags,
+                len(diags),
             )
             recovered_overview: str | None = None
             recovered_cites: list[str] = []
@@ -811,7 +815,9 @@ def run_triage_pipeline_for_state(state: dict, esr_id: str, *, allow_llm: bool =
             return existing
 
     veteran = state.get("veteransById", {}).get(esr.get("veteranId"), {})
-    result = triage_workflow_graph.invoke({
+    from app.security.privacy_model import invoke_private
+
+    result = invoke_private(triage_workflow_graph, {
         "esr_id": esr_id,
         "esr": esr,
         "veteran": veteran,

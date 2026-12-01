@@ -285,23 +285,29 @@ class Stage2ResilienceTests(unittest.TestCase):
         self.assertIn("evidenceCoverage", dossier)
 
     def test_circuit_breaker_recovers_after_cooldown_and_secondary_uses_native_tools(self) -> None:
+        self.enterContext(patch.object(AgenticModelRouter, "_has_azure", return_value=True))
+        self.enterContext(patch.object(AgenticModelRouter, "_has_secondary", return_value=True))
+        clock = self.enterContext(patch("app.services.intake_processing.time"))
+        clock.monotonic.return_value = 100.0
         router = AgenticModelRouter()
-        with patch.object(router, "_has_azure", return_value=True), \
-             patch.object(router, "_has_secondary", return_value=True), \
-             patch.object(router, "_call_azure", side_effect=RuntimeError("azure timeout")), \
-             patch.object(router, "_call_secondary", return_value=('{"caseOverview":"ok","citationLabels":[],"contentions":[]}', "native-tool-schema")):
+        secondary = self.enterContext(patch.object(
+            router, "_call_secondary", return_value=('{"caseOverview":"ok"}', "native-tool-schema"),
+        ))
+        with patch.object(router, "_call_azure", side_effect=RuntimeError("azure timeout")) as azure:
             out = router.execute("triage_case_summary", {}, "inst", [], max_tokens=1200)
+            self.assertEqual(azure.call_count, 2)
         self.assertIn("caseOverview", out)
         self.assertEqual(router.get_circuit_state(), "open")
         self.assertEqual(router.get_last_audit()["structuredMode"], "native-tool-schema")
 
-        # Expire cooldown -> circuit transitions to half-open and recovers Azure
-        router.azure_circuit_open_until = 0.0
-        with patch.object(router, "_has_azure", return_value=True), \
-             patch.object(router, "_call_azure", return_value='{"caseOverview":"azure-ok","citationLabels":[],"contentions":[]}'):
+        clock.monotonic.return_value += router.CIRCUIT_COOLDOWN_SECONDS
+        self.assertEqual(router.get_circuit_state(), "half-open")
+        with patch.object(router, "_call_azure", return_value='{"caseOverview":"azure-ok"}') as azure:
             out2 = router.execute("triage_case_summary", {}, "inst", [], max_tokens=1200)
+            azure.assert_called_once()
         self.assertIn("azure-ok", out2)
         self.assertEqual(router.get_circuit_state(), "closed")
+        secondary.assert_called_once()
 
     def test_normalized_tables_and_single_active_job_coordination(self) -> None:
         state = _sample_state()

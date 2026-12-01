@@ -21,6 +21,6 @@ def is_legacy_example(state: dict, esr: dict) -> bool:
         esr["id"].startswith("esr-local-") and claimant and claimant.get("displayName") in PLACEHOLDER_NAMES
         and any(
             state["evidenceDocumentsById"].get(key, {}).get("sourceReference") in EXAMPLE_DOCUMENT_NAMES
-            for key in esr["evidenceDocumentIds"]
+            for key in esr.get("evidenceDocumentIds", [])
         )
     )

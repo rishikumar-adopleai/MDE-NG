@@ -9,9 +9,10 @@ const mobileViewport = '(max-width: 900px)';
 type NavigationProps = {
   page: WorkspacePage;
   onNavigate: (page: WorkspacePage) => void;
+  availableStages: ReadonlySet<StageKey>;
 };
 
-function StageLinks({ page, onNavigate }: NavigationProps) {
+function StageLinks({ page, onNavigate, availableStages }: NavigationProps) {
   function follow(event: MouseEvent<HTMLAnchorElement>, target: WorkspacePage) {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
@@ -23,7 +24,7 @@ function StageLinks({ page, onNavigate }: NavigationProps) {
       aria-label="Dashboard" onClick={event => follow(event, 'Dashboard')}>
       <LayoutDashboard size={19} aria-hidden="true" /><span>Dashboard</span>
     </a>
-    {navItems.map(({ name, icon: Icon }) => <a key={name}
+    {navItems.filter(({ name }) => availableStages.has(name)).map(({ name, icon: Icon }) => <a key={name}
       href={workspaceHref(name)} aria-current={page === name ? 'page' : undefined}
       aria-label={name} onClick={event => follow(event, name)}>
       <Icon size={19} aria-hidden="true" />
@@ -36,7 +37,7 @@ function WorkspaceBrand() {
   return <div className="workflow-brand"><span className="workflow-brand-mark"><Hospital size={21} aria-hidden="true" /></span><strong>MDE-NG</strong></div>;
 }
 
-export function WorkspaceNavigation({ page, onNavigate, open, onClose }: NavigationProps & { open: boolean; onClose: () => void }) {
+export function WorkspaceNavigation({ page, onNavigate, availableStages, open, onClose }: NavigationProps & { open: boolean; onClose: () => void }) {
   const drawer = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = drawer.current;
@@ -55,7 +56,7 @@ export function WorkspaceNavigation({ page, onNavigate, open, onClose }: Navigat
   return <>
     <aside className="workflow-sidebar" aria-label="MDE-NG">
       <WorkspaceBrand />
-      <StageLinks page={page} onNavigate={onNavigate} />
+      <StageLinks page={page} onNavigate={onNavigate} availableStages={availableStages} />
       <span className="workflow-rail-footer" aria-hidden="true"><ShieldCheck size={18} /></span>
     </aside>
     <dialog ref={drawer} className="workflow-drawer" id="workflow-drawer" aria-label="Workflow navigation"
@@ -65,7 +66,7 @@ export function WorkspaceNavigation({ page, onNavigate, open, onClose }: Navigat
           <WorkspaceBrand />
           <button type="button" className="workflow-icon-button" aria-label="Close navigation" onClick={onClose} autoFocus><X size={20} /></button>
         </div>
-        <StageLinks page={page} onNavigate={onNavigate} />
+        <StageLinks page={page} onNavigate={onNavigate} availableStages={availableStages} />
       </div>
     </dialog>
   </>;
@@ -94,7 +95,6 @@ function WorkspaceAccount() {
     setSignOutError(false);
     try {
       await logout();
-      window.location.reload();
     } catch {
       setSignOutError(true);
       setSigningOut(false);

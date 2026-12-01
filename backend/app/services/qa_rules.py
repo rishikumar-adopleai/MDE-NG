@@ -16,6 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Stage3Examiner, Stage3Facility
+from app.security.errors import PublicError
 from app.services.scheduling import is_license_valid_for_exam_date
 from app.services.va_dbq_catalog import requested_form_label
 from app.services.va_rules import RULES_VERSION
@@ -1131,14 +1132,13 @@ def run_deterministic_qa_rules(
     for c in checks:
         if c["status"] not in {"failed", "human-review-required", "unable-to-verify"}:
             continue
-        already_open = any(
+        already_handled = any(
             (qa_findings.get(fid) or {}).get("origin") == "deterministic"
             and (qa_findings.get(fid) or {}).get("versionId") == version["id"]
             and (qa_findings.get(fid) or {}).get("checkKey") == c["key"]
-            and (qa_findings.get(fid) or {}).get("status") in {"open", "correction-requested"}
             for fid in finding_ids
         )
-        if already_open:
+        if already_handled:
             continue
         fid = f"finding-rule-{review_id}-{c['key']}-{int(datetime.now(UTC).timestamp() * 1000)}"
         qa_findings[fid] = {
@@ -1192,7 +1192,9 @@ def run_deterministic_qa_rules(
     }
 
 
-def check_independent_qa_reviewer(state: dict, review: dict, actor_id: str, actor_role: str) -> None:
+def check_independent_qa_reviewer(
+    state: dict, review: dict, actor_id: str, actor_role: str, actor_examiner_id: str | None = None
+) -> None:
     """Enforce separation of duties: neither the signing clinician nor performing examiner can QA/approve their own report (unless admin override)."""
     if not review or not actor_id:
         return
@@ -1204,9 +1206,11 @@ def check_independent_qa_reviewer(state: dict, review: dict, actor_id: str, acto
     signer_actor = str(attest.get("staffActorId") or "")
     signer_examiner = str(attest.get("examinerId") or "")
     performing_examiner = str(exam.get("examinerId") or "")
-    if actor_role != "admin" and actor_id in {x for x in (signer_actor, signer_examiner, performing_examiner) if x}:
+    if actor_id in {x for x in (signer_actor, signer_examiner, performing_examiner) if x} or (
+        actor_examiner_id and actor_examiner_id in {signer_examiner, performing_examiner}
+    ):
         from fastapi import HTTPException
-        raise HTTPException(
+        raise PublicError(
             403,
             "Separation of duties: the examiner or clinician who performed or signed this report cannot act as its independent QA reviewer.",
         )
@@ -1220,19 +1224,20 @@ def enforce_backend_qa_approval(
     actor_role: str,
     approval_note: str = "",
     manual_override: Any = False,
+    actor_examiner_id: str | None = None,
 ) -> dict[str, Any]:
     """Authoritative backend validation before allowing QA approval of a signed DBQ revision."""
     from fastapi import HTTPException
 
     review = (state.get("qaReviewsById") or {}).get(review_id)
     if not review:
-        raise HTTPException(404, "QA review record not found.")
-    check_independent_qa_reviewer(state, review, actor_id, actor_role)
+        raise PublicError(404, "QA review record not found.")
+    check_independent_qa_reviewer(state, review, actor_id, actor_role, actor_examiner_id)
 
     dbq = (state.get("dbqsById") or {}).get(review.get("dbqId") or "")
     version = (state.get("dbqVersionsById") or {}).get(review.get("versionId") or "")
     if not dbq or not version or dbq.get("signedVersionId") != version.get("id") or dbq.get("currentVersionId") != version.get("id"):
-        raise HTTPException(422, "Only the exact locked, currently signed DBQ revision can be approved by QA.")
+        raise PublicError(422, "Only the exact locked, currently signed DBQ revision can be approved by QA.")
 
     now = _now_iso()
     if review.get("isStale"):
@@ -1250,26 +1255,45 @@ def enforce_backend_qa_approval(
             "Linked evidence or diagnostic results changed prior to QA approval.",
             affected_dbq_ids={dbq["id"]},
         )
-        raise HTTPException(422, "Underlying evidence or diagnostics changed since QA evaluation; re-run Stage 5 checks/audit before approval.")
+        raise PublicError(422, "Underlying evidence or diagnostics changed since QA evaluation; re-run Stage 5 checks/audit before approval.")
 
     if not review.get("checks") or review.get("ruleVersion") != QA_RULES_VERSION:
         run_deterministic_qa_rules(db, state, review_id)
 
+    findings_by_id = state.get("qaFindingsById") or {}
+    review_findings = [
+        findings_by_id[fid]
+        for fid in (review.get("findingIds") or [])
+        if fid in findings_by_id
+    ]
+
+    def _is_check_dispositioned(c: dict) -> bool:
+        st = c.get("status")
+        if st in {"passed", "not-applicable"}:
+            return True
+        if st == "failed":
+            return False
+        # For "human-review-required" or "unable-to-verify", a human reviewer must review and resolve the finding
+        rel_findings = [
+            f for f in review_findings
+            if f.get("origin") == "deterministic"
+            and f.get("versionId") == version["id"]
+            and f.get("checkKey") == c.get("key")
+        ]
+        return len(rel_findings) > 0 and all(f.get("status") == "resolved" for f in rel_findings)
+
     unresolved_checks = [
         c for c in (review.get("checks") or [])
-        if c.get("status") in {"failed", "human-review-required", "unable-to-verify"}
+        if not _is_check_dispositioned(c)
     ]
     if unresolved_checks:
         labels = "; ".join(f"{c.get('ruleId') or c.get('key')}: {c.get('status')}" for c in unresolved_checks[:4])
         raise HTTPException(422, f"Cannot approve QA review until deterministic rule checks are resolved ({labels}).")
 
-    findings_by_id = state.get("qaFindingsById") or {}
     open_blockers = [
-        findings_by_id[fid]
-        for fid in (review.get("findingIds") or [])
-        if fid in findings_by_id
-        and findings_by_id[fid].get("status") in {"open", "correction-requested"}
-        and findings_by_id[fid].get("severity") in {"blocking", "review"}
+        f for f in review_findings
+        if f.get("status") in {"open", "correction-requested"}
+        and f.get("severity") in {"blocking", "review"}
     ]
     if open_blockers:
         titles = "; ".join(str(f.get("title") or f.get("id")) for f in open_blockers[:3])
@@ -1282,7 +1306,7 @@ def enforce_backend_qa_approval(
             or (isinstance(manual_override, dict) and manual_override.get("confirmed"))
         )
         if not confirmed or len(str(approval_note or "").strip()) < 10:
-            raise HTTPException(
+            raise PublicError(
                 422,
                 "AI clinical audit failed or was partial; check manual review confirmation and enter an approval note (minimum 10 characters) before approving.",
             )
@@ -1310,20 +1334,22 @@ def enforce_backend_stage6_delivery(
 ) -> dict[str, Any]:
     """Authoritative backend guard for Stage 6 delivery, version/digest integrity, contention checks, and DB idempotency."""
     from fastapi import HTTPException
+    from app.services.delivery_rules import enforce_delivery_gates
 
-    if actor_role not in {"delivery", "admin"}:
-        raise HTTPException(403, "Only authorized VA Delivery / Operations staff may execute Stage 6 actions.")
-
+    if actor_role != "staff":
+        raise PublicError(403, "Only authorized VA Delivery / Operations staff may execute Stage 6 actions.")
     now = _now_iso()
+    if action == "closeESR":
+        enforce_delivery_gates(db, state, action, args, actor_id, actor_role)
     if action in {"validateResultsPackage", "prepareResultsPackage", "simulatePackageTransmission", "uploadContentionDocuments", "sendContentionRap"}:
         pkg_id = str(args[0]) if args else ""
         pack = (state.get("resultsPackagesById") or {}).get(pkg_id)
         if not pack:
-            raise HTTPException(404, "Results package not found.")
+            raise PublicError(404, "Results package not found.")
         esr_id = str(pack.get("esrId") or "")
         esr = (state.get("esrsById") or {}).get(esr_id) or {}
         if esr.get("workflowClosedAt") or pack.get("preparationStatus") == "closed":
-            raise HTTPException(422, "Cannot modify a closed ESR or delivered/closed results package.")
+            raise PublicError(422, "Cannot modify a closed ESR or delivered/closed results package.")
 
         # Select contention subset when per-contention upload/RAP is invoked
         selected_cids = (
@@ -1361,12 +1387,15 @@ def enforce_backend_stage6_delivery(
                 recorded_digest = review.get("approvedEvidenceDigest") or review.get("evidenceDigest")
                 if not _matches_recorded_qa_digest(state, review["id"], str(recorded_digest or ""), live_digest):
                     invalidate_stale_qa_reviews(state, check_esr_id, now, "Evidence changed prior to Stage 6 delivery.", affected_dbq_ids={dbq["id"]})
-                    raise HTTPException(422, "Underlying clinical evidence or diagnostics changed prior to delivery; Stage 5 QA revalidation required.")
+                    raise PublicError(422, "Underlying clinical evidence or diagnostics changed prior to delivery; Stage 5 QA revalidation required.")
+
+        enforce_delivery_gates(db, state, action, args, actor_id, actor_role)
 
         # DB-backed duplicate RAP transmission prevention when confirmable
         simulate_fail = bool(args[2]) if action == "sendContentionRap" and len(args) > 2 else False
         if db is not None and action == "sendContentionRap" and not simulate_fail:
             from sqlalchemy import select
+
             from app.models import Stage6DeliveryOperation
             rev_lock = "|".join(
                 f"{cid}:{((state.get('resultsPackagesById') or {}).get(pkg_id, {}).get('contentionDeliveries') or {}).get(cid, {}).get('revisionIds', {})}"
@@ -1380,11 +1409,12 @@ def enforce_backend_stage6_delivery(
                 )
             )
             if existing_op:
-                raise HTTPException(409, "Duplicate RAP transmission blocked by database idempotency check.")
+                raise PublicError(409, "Duplicate RAP transmission blocked by database idempotency check.")
             return {"dbOpKind": "rap-send", "dbOpKey": op_key, "esrId": esr_id}
 
     if db is not None and action == "createLinkedReworkESR" and args and isinstance(args[0], dict):
         from sqlalchemy import select
+
         from app.models import Stage6DeliveryOperation
         payload = args[0]
         orig_id = str(payload.get("originalEsrId") or "")
@@ -1401,7 +1431,30 @@ def enforce_backend_stage6_delivery(
             )
         )
         if existing_op:
-            raise HTTPException(409, "Duplicate incoming Rework ESR rejected by database idempotency check.")
+            raise PublicError(409, "Duplicate incoming Rework ESR rejected by database idempotency check.")
         return {"dbOpKind": "rework-esr", "dbOpKey": op_key, "esrId": orig_id}
+
+    if db is not None and action == "assessReworkESR" and len(args) > 1 and isinstance(args[1], dict):
+        from sqlalchemy import select
+        from app.models import Stage6DeliveryOperation
+        rework_id = str(args[0])
+        decision = args[1]
+        route = str(decision.get("route") or "")
+        note = str(decision.get("assessmentNote") or "").strip().lower()
+        allowed_routes = {"report-correction", "additional-exam", "additional-exam-deferred", "technical-delivery-issue", "pending-clarification"}
+        if route not in allowed_routes:
+            raise PublicError(422, "Choose a supported rework route.")
+        if not note:
+            raise PublicError(422, "Assessment note is required.")
+        op_key = hashlib.sha256(f"{rework_id}|{route}|{note}".encode("utf-8")).hexdigest()[:64]
+        existing_op = db.scalar(
+            select(Stage6DeliveryOperation).where(
+                Stage6DeliveryOperation.operation_kind == "rework-assess",
+                Stage6DeliveryOperation.idempotency_key == op_key,
+            )
+        )
+        if existing_op:
+            raise PublicError(409, "Duplicate rework assessment blocked by database idempotency check.")
+        return {"dbOpKind": "rework-assess", "dbOpKey": op_key, "esrId": rework_id}
 
     return {}

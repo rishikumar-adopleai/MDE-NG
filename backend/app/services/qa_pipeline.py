@@ -82,7 +82,7 @@ def record_qa_audit_event(
             detail=json.dumps(sanitized, sort_keys=True)[:3900],
         ))
     except Exception:
-        logger.warning("Stage 5 failed to record AuditEvent action=%s ref=%s", action, object_ref)
+        logger.warning("Stage 5 failed to record the audit event.")
 
 
 class QAAuditWarningModel(BaseModel):
@@ -635,8 +635,7 @@ def _validate_qa_audit_payload(
 def _execute_guarded_audit_batch(state: QAAuditGraphState) -> QAAuditGraphState:
     attempt = int(state.get("attempt") or 0) + 1
     ctx = state["context"]
-    errors = list(state.get("errors") or [])
-    base_prompt = STAGE5_QA_AUDIT_PROMPT if attempt == 1 else f"{STAGE5_QA_AUDIT_REPAIR_PROMPT}\n\nErrors to fix:\n" + "\n".join(errors)
+    base_prompt = STAGE5_QA_AUDIT_PROMPT if attempt == 1 else STAGE5_QA_AUDIT_REPAIR_PROMPT
     payload_input = {
         "batchIndex": ctx.get("batchIndex", 1),
         "batchTotal": ctx.get("batchTotal", 1),
@@ -738,7 +737,9 @@ def run_guarded_qa_audit_llm(context: dict, max_repair_attempts: int = 2) -> dic
     if not valid_ids and context.get("validSourceIds"):
         valid_ids = [str(x) for x in context["validSourceIds"]]
 
-    out = _QA_AUDIT_GRAPH.invoke({
+    from app.security.privacy_model import invoke_private
+
+    out = invoke_private(_QA_AUDIT_GRAPH, {
         "context": context,
         "valid_source_ids": valid_ids,
         "source_lookup": source_lookup,
@@ -838,16 +839,14 @@ def _sync_ai_warnings_into_findings(
     qa_findings = state.setdefault("qaFindingsById", {})
     finding_ids = list(review.get("findingIds") or [])
 
-    # Close stale open ai-audit findings for this review before inserting current verified run warnings
-    for fid in finding_ids:
-        f = qa_findings.get(fid)
-        if not f or f.get("origin") != "ai-audit":
-            continue
-        if f.get("status") in {"open", "correction-requested"}:
-            f["status"] = "resolved"
-            f["comments"] = [*f.get("comments", []), "Superseded by refreshed Stage 5 AI clinical audit."]
-            f["updatedAt"] = now
-            f["version"] = f.get("version", 1) + 1
+    def _matches_warning(f: dict, w: dict) -> bool:
+        if f.get("origin") != "ai-audit" or f.get("versionId") != version["id"]:
+            return False
+        # Match by title or sectionReference + issueCategory
+        return bool(
+            f.get("title") == w.get("title")
+            or (f.get("sectionReference") == w.get("sectionReference") and f.get("issueCategory") == w.get("issueCategory"))
+        )
 
     def _cited_source_objs(sids: list[str]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -877,7 +876,26 @@ def _sync_ai_warnings_into_findings(
         return out
 
     created_ids: list[str] = []
+    matched_finding_ids: set[str] = set()
+
     for idx, w in enumerate(warnings, 1):
+        # Look for existing finding for this warning on this review version
+        existing_fid = next(
+            (
+                fid for fid in finding_ids
+                if fid in qa_findings and _matches_warning(qa_findings[fid], w)
+            ),
+            None,
+        )
+        if existing_fid:
+            matched_finding_ids.add(existing_fid)
+            existing_finding = qa_findings[existing_fid]
+            # If already resolved (by human reviewer or previous run), preserve their resolution!
+            if existing_finding.get("status") == "resolved":
+                continue
+            # If already open, keep it open without spawning duplicates
+            continue
+
         sev = "review" if w.get("severity") == "review" else "advisory"
         evidence_doc_ids = list(dict.fromkeys(
             str((source_lookup.get(sid) or {}).get("documentId"))
@@ -910,6 +928,26 @@ def _sync_ai_warnings_into_findings(
         }
         finding_ids.append(fid)
         created_ids.append(fid)
+        matched_finding_ids.add(fid)
+
+    # For any open AI findings on this revision that were NOT produced by this audit run,
+    # mark them resolved because the AI audit no longer detected the issue!
+    for fid in finding_ids:
+        if fid in matched_finding_ids:
+            continue
+        f = qa_findings.get(fid)
+        if not f or f.get("origin") != "ai-audit" or f.get("versionId") != version["id"]:
+            continue
+        if f.get("status") in {"open", "correction-requested"}:
+            f["status"] = "resolved"
+            cleared_note = "Automatically resolved because the refreshed Stage 5 AI clinical audit no longer detected this issue."
+            f["comments"] = [*f.get("comments", []), cleared_note]
+            f["resolutionHistory"] = [
+                *f.get("resolutionHistory", []),
+                {"at": now, "actorId": "system-rules", "status": "resolved", "comment": cleared_note},
+            ]
+            f["updatedAt"] = now
+            f["version"] = f.get("version", 1) + 1
 
     review["findingIds"] = finding_ids
     return created_ids
@@ -1082,9 +1120,7 @@ def run_qa_audit_for_state(
     review["updatedAt"] = now
     review["version"] = review.get("version", 1) + 1
     logger.info(
-        "Stage 5 audit completed review=%s version=%s aiStatus=%s batches=%s/%s findings=%s",
-        review_id,
-        version["id"],
+        "Stage 5 audit completed aiStatus=%s batches=%s/%s findings=%s",
         ai_audit["status"],
         ai_audit["batchesSucceeded"],
         ai_audit["batchesPlanned"],
@@ -1122,7 +1158,9 @@ def run_qa_audit_for_state(
     }
 
 
-def enqueue_qa_audit_job(db: Session, review_id: str, *, force: bool = False) -> str:
+def enqueue_qa_audit_job(db: Session, review_id: str, *, actor_id: str,
+                         required_permissions: tuple[str, ...] = ("qa:review", "ai:review"),
+                         force: bool = False) -> str:
     """Create or reuse a DB-backed Stage 5 QA audit job + OutboxJob with digest deduplication."""
     from app.services.workspace_store import get_state
 
@@ -1190,11 +1228,13 @@ def enqueue_qa_audit_job(db: Session, review_id: str, *, force: bool = False) ->
             "versionId": version_id,
             "evidenceDigest": digest,
             "force": bool(force),
+            "authorizedActor": actor_id,
+            "authorizedPermissions": list(required_permissions),
         },
     ))
     record_qa_audit_event(
         db,
-        "system-qa",
+        actor_id,
         "qa-audit-queued",
         review_id,
         {"qaJobId": qa_job_id, "reviewId": review_id, "versionId": version_id, "evidenceDigest": digest, "force": force},
@@ -1210,12 +1250,14 @@ def finish_qa_audit_job(job_id: str, lease: str, review_id: str, *, force: bool 
     qa_job_id = ""
     expected_version_id = ""
     expected_digest = ""
+    authorized_payload: dict[str, Any] = {}
 
     # Phase 1: Claim Stage5QAAuditJob metadata & compute AI/rules without holding DB write lock across LLM calls
     with SessionLocal() as db:
         outbox = db.scalar(select(OutboxJob).where(OutboxJob.id == job_id))
         if outbox and isinstance(outbox.payload, dict):
             p = outbox.payload
+            authorized_payload = dict(p)
             qa_job_id = str(p.get("qaJobId") or "")
             expected_version_id = str(p.get("versionId") or "")
             expected_digest = str(p.get("evidenceDigest") or "")
@@ -1244,7 +1286,20 @@ def finish_qa_audit_job(job_id: str, lease: str, review_id: str, *, force: bool 
         if not expected_digest:
             expected_digest = compute_qa_evidence_digest(state, review_id)
 
-        audit_out = run_qa_audit_for_state(None, state, review_id, allow_llm=True, force=force)
+        from app.services.intake_store import worker_evidence_allowed
+        if not worker_evidence_allowed(db, authorized_payload, str(review.get("esrId") or "")):
+            if qa_job_id:
+                db.execute(update(Stage5QAAuditJob).where(Stage5QAAuditJob.job_id == qa_job_id)
+                           .values(status="blocked", last_error="Authorization unavailable before AI review.", updated_at=datetime.now(UTC)))
+            db.execute(update(OutboxJob).where(OutboxJob.id == job_id, OutboxJob.status == lease)
+                       .values(status="blocked"))
+            db.commit()
+            return
+
+        audit_out = run_qa_audit_for_state(
+            None, state, review_id,
+            allow_llm=settings.intake_provider == "azure-openai", force=force,
+        )
         computed_ai = dict(audit_out.get("aiAudit") or {})
         computed_coverage = dict(audit_out.get("evidenceCoverage") or {})
         computed_ai_findings = {
@@ -1257,18 +1312,20 @@ def finish_qa_audit_job(job_id: str, lease: str, review_id: str, *, force: bool 
     # Phase 2: Atomic commit with stale/version guard and 409 retry (never re-running LLM on version conflict)
     for _attempt in range(3):
         with SessionLocal() as db:
+            current_job = db.get(OutboxJob, job_id)
+            latest_state = get_state(db, initialize=False)
+            latest_review = (latest_state.get("qaReviewsById") or {}).get(review_id)
+            if (not current_job or current_job.status != lease or not latest_review or
+                    not worker_evidence_allowed(db, authorized_payload, str(latest_review.get("esrId") or ""))):
+                if current_job and current_job.status == lease:
+                    current_job.status = "blocked"
+                    if qa_job_id:
+                        db.execute(update(Stage5QAAuditJob).where(Stage5QAAuditJob.job_id == qa_job_id)
+                                   .values(status="blocked", last_error="Authorization revoked before result persistence.", updated_at=datetime.now(UTC)))
+                    db.commit()
+                return
             latest_state = get_state(db)
             latest_review = (latest_state.get("qaReviewsById") or {}).get(review_id)
-            if not latest_review:
-                if qa_job_id:
-                    db.execute(
-                        update(Stage5QAAuditJob)
-                        .where(Stage5QAAuditJob.job_id == qa_job_id)
-                        .values(status="superseded", updated_at=datetime.now(UTC))
-                    )
-                db.execute(update(OutboxJob).where(OutboxJob.id == job_id, OutboxJob.status == lease).values(status="completed"))
-                db.commit()
-                return
 
             latest_digest = compute_qa_evidence_digest(latest_state, review_id)
             if (

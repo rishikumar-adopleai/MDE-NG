@@ -6,7 +6,7 @@ import { getCaseMetrics } from '../src/domain/selectors.ts';
 import {
   WorkflowRuleError,
   addQAFinding, approveQAReview, assessReworkESR, computeEsrCompletionStatus, computeOperationalMetrics, computeReconciliationFindings,
-  createLinkedReworkESR, qaApprovalBlockers, resolveQAFinding, runQAChecklist, recordSimulatedContentionCancellation, recordSimulatedPackageResponse, simulatePackageTransmission,
+  createLinkedReworkESR, qaApprovalBlockers, requestCorrection, resolveQAFinding, runQAChecklist, recordSimulatedContentionCancellation, recordSimulatedPackageResponse, simulatePackageTransmission,
   sendContentionRap, updateReworkRootCause, uploadContentionDocuments,
   examinerEligibility, getTriageMapping, holdAppointment, prepareResultsPackage,
   resubmitCorrection, reviewContention, reviewIntakeException, saveDBQDraft, validateResultsPackage,
@@ -363,6 +363,66 @@ test('Stage 5 blocks approval on review findings, stale reviews, or failed AI wi
   const approved = approveQAReview(state, review.id, 'Manually verified all linked facts, diagnostics, and DBQ values.', 'user-qa', true);
   assert.equal(approved.qaReviewsById[review.id].status, 'approved');
   assert.equal(approved.qaReviewsById[review.id].manualAiOverride.confirmed, true);
+
+  // An 'unable-to-verify' or 'human-review-required' check blocks until dispositioned (finding resolved)
+  let testState = {
+    ...state,
+    qaReviewsById: {
+      ...state.qaReviewsById,
+      [review.id]: {
+        ...state.qaReviewsById[review.id],
+        checks: [
+          ...(state.qaReviewsById[review.id].checks ?? []).map(c => c.key === 'required-fields' ? { ...c, status: 'unable-to-verify' } : c),
+        ],
+        aiAudit: undefined,
+      },
+    },
+  };
+  // Before finding is resolved, blocks approval
+  let blockers = qaApprovalBlockers(testState, testState.qaReviewsById[review.id]);
+  assert.ok(blockers.some(b => b.includes('Resolve or disposition failed, unverified, or human-review')));
+
+  // Add deterministic finding for required-fields check
+  const ruleFindingId = `finding-test-unverified-${Date.now()}`;
+  testState = {
+    ...testState,
+    qaFindingsById: {
+      ...testState.qaFindingsById,
+      [ruleFindingId]: {
+        id: ruleFindingId,
+        version: 1,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        esrId: review.esrId,
+        qaReviewId: review.id,
+        dbqId: review.dbqId,
+        sectionReference: 'Required fields',
+        issueCategory: 'missing-required-field',
+        severity: 'review',
+        title: 'Form version v25.1 unverified schema',
+        supportingEvidenceIds: [],
+        reviewerId: 'system-rules',
+        status: 'open',
+        comments: ['Requires human QA disposition.'],
+        resolutionHistory: [],
+        origin: 'deterministic',
+        checkKey: 'required-fields',
+        versionId: review.versionId,
+      },
+    },
+    qaReviewsById: {
+      ...testState.qaReviewsById,
+      [review.id]: {
+        ...testState.qaReviewsById[review.id],
+        findingIds: [...testState.qaReviewsById[review.id].findingIds, ruleFindingId],
+      },
+    },
+  };
+
+  // Resolving the finding dispositions the check
+  testState = resolveQAFinding(testState, ruleFindingId, 'Manually verified schema and field completeness against contract.');
+  blockers = qaApprovalBlockers(testState, testState.qaReviewsById[review.id]);
+  assert.equal(blockers.length, 0, 'Dispositioned unable-to-verify check should no longer block approval');
 });
 
 test('Stage 6 supports independent contention RAP, failure/retry without duplicate upload, completion logic, and linked multi-contention Rework ESR assessment', () => {
@@ -439,7 +499,7 @@ test('Stage 6 supports independent contention RAP, failure/retry without duplica
     reworkRequestKey: 'va-rw-001',
   }), WorkflowRuleError);
 
-  // 5. Human assessment routes: pending-clarification -> then route to report-correction (Stage 4 -> Stage 5 -> Stage 6)
+  // 5. Human assessment routes: pending-clarification -> then route to report-correction (Stage 5 QA first -> Stage 4 if needed)
   state = assessReworkESR(state, rwEsrId, {
     route: 'pending-clarification',
     assessmentNote: 'Awaiting VA date clarification.',
@@ -449,37 +509,66 @@ test('Stage 6 supports independent contention RAP, failure/retry without duplica
 
   state = assessReworkESR(state, rwEsrId, {
     route: 'report-correction',
-    assessmentNote: 'Route to Stage 4 examiner to document ROM degrees and clarify history.',
+    assessmentNote: 'Route to Stage 5 Internal QA first with pinned VA defect note.',
     deficiencyCategory: 'missing-measurement',
-    responsibleStage: 'Clinical Evaluation',
-    correctiveAction: 'Examiner to add goniometer ROM degrees in V2.',
+    responsibleStage: 'Internal QA',
+    correctiveAction: 'QA to review defect note and determine if clinician re-signing is required.',
   });
   assert.equal(state.esrsById[rwEsrId].reworkDetails.reworkRoute, 'report-correction');
   const rwDbq = Object.values(state.dbqsById).find(d => d.esrId === rwEsrId);
   assert.ok(rwDbq);
-  const rwVer = state.dbqVersionsById[rwDbq.currentVersionId];
-  state = completeClinicalReview(state, rwDbq.id, { versionId: rwVer.id, confirmed: true, draftRevision: rwVer.version });
+  assert.equal(rwDbq.status, 'ready-for-qa');
+
+  // Verify Stage 5 (Internal QA) has the review with pinned VA defect note
   const rwQa = Object.values(state.qaReviewsById).find(r => r.dbqId === rwDbq.id);
-  state = runQAChecklist(state, rwQa.id).state;
-  state = approveQAReview(state, rwQa.id, 'Verified rework V2 ROM measurements against VA instructions.');
+  assert.ok(rwQa);
+  assert.equal(rwQa.isVaReportFix, true);
+  assert.ok(rwQa.vaFixNote.includes('Provide missing ROM measurements'));
+  assert.ok(Object.values(state.workItemsById).some(w => w.stage === 'Internal QA' && w.entityId === rwQa.id));
+
+  // QA determines clinical re-signing is required: request correction sends to Stage 4 (Clinical Evaluation)
+  const rwFinding = rwQa.findingIds.map(fid => state.qaFindingsById[fid]).find(Boolean);
+  assert.ok(rwFinding);
+  state = requestCorrection(state, rwFinding.id, 'Examiner must re-measure ROM with goniometer and re-sign report.');
+  assert.equal(state.dbqsById[rwDbq.id].status, 'correction-required');
+  assert.ok(Object.values(state.workItemsById).some(w => w.stage === 'Clinical Evaluation' && w.entityId === rwDbq.id));
+
+  // Clinician resubmits correction and re-signs in Stage 4
+  const rwVer = state.dbqVersionsById[rwDbq.currentVersionId];
+  state = resubmitCorrection(state, rwDbq.id, { ...rwVer.values, flexion: '120 degrees' });
+  const rwVer2 = state.dbqVersionsById[state.dbqsById[rwDbq.id].currentVersionId];
+  state = completeClinicalReview(state, rwDbq.id, { versionId: rwVer2.id, confirmed: true, draftRevision: rwVer2.version });
+  const rwQa2 = Object.values(state.qaReviewsById).find(r => r.dbqId === rwDbq.id);
+  state = resolveQAFinding(state, rwFinding.id, 'Resolved: Clinician documented goniometer measurements.');
+  state = runQAChecklist(state, rwQa2.id).state;
+  state = approveQAReview(state, rwQa2.id, 'Verified rework V2 ROM measurements against VA instructions.');
   assert.equal(state.dbqsById[rwDbq.id].status, 'approved-for-package');
 
-  // Verify successive rework ESR is allowed and operational metrics + analytics work
+  // 6. Verify "Additional examination required" reopens Stage 3 (Scheduling) instead of dead-end deferred workflow
   const rw2 = createLinkedReworkESR(state, {
     originalEsrId: esr.id,
     affectedContentionIds: [c1],
     reworkCategory: 'clarification',
-    vaSpecialInstructions: 'Verify secondary diagnostic lab unit label.',
+    vaSpecialInstructions: 'Additional examination required: specialist MRI follow-up.',
     reworkRequestKey: 'va-rw-002',
   });
   state = rw2.state;
   state = assessReworkESR(state, rw2.reworkEsrId, {
-    route: 'additional-exam-deferred',
-    assessmentNote: 'Requires new clinic exam; flagged deferred in demo.',
+    route: 'additional-exam',
+    assessmentNote: 'Reopening Stage 3 Scheduling for affected contention.',
     deficiencyCategory: 'missing-diagnostic',
     responsibleStage: 'Scheduling',
   });
-  assert.equal(state.esrsById[rw2.reworkEsrId].reworkDetails.reworkRoute, 'additional-exam-deferred');
+  assert.equal(state.esrsById[rw2.reworkEsrId].reworkDetails.reworkRoute, 'additional-exam');
+
+  // Verify Stage 3 Scheduling is reopened for rw2
+  const rw2Req = Object.values(state.examinationRequirementsById).find(r => r.esrId === rw2.reworkEsrId);
+  assert.ok(rw2Req);
+  assert.equal(rw2Req.status, 'approved');
+  const rw2Exam = Object.values(state.examinationsById).find(e => e.esrId === rw2.reworkEsrId);
+  assert.ok(rw2Exam);
+  assert.equal(rw2Exam.status, 'awaiting-scheduling');
+  assert.ok(Object.values(state.workItemsById).some(w => w.stage === 'Scheduling' && (w.entityId === rw2Exam.id || w.entityId === rw2Req.id)));
 
   state = updateReworkRootCause(state, created.analyticsId, { resolutionOutcome: 'resolved-accepted' });
   assert.equal(state.reworkAnalyticsById[created.analyticsId].resolutionOutcome, 'resolved-accepted');

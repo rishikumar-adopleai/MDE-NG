@@ -1,13 +1,14 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 
 from app.core.security import CurrentUser, get_current_user
+from app.security.errors import PublicError
 
 router = APIRouter(tags=["Workflow placeholders"])
 
 
 def pending_workflow(user: CurrentUser = Depends(get_current_user)) -> None:
     """Visible placeholder until stage rules and persistence operations are implemented."""
-    raise HTTPException(status_code=501, detail="Workflow operation is scaffolded but not implemented yet.")
+    raise PublicError(status_code=501, detail="Workflow operation is scaffolded but not implemented yet.")
 
 
 @router.post("/mock-va/esr", status_code=501, dependencies=[Depends(pending_workflow)])

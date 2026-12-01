@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field, ValidationError
 
 from app.core.config import settings
+from app.security.errors import PublicError
 from app.services.intake_store import record, refresh_intake_work, timestamp, touch
 from app.services.intake_view import TRIAGE_ACTIVE_STATES, has_readable_evidence, linked_documents
 from app.services.triage_pipeline import STAGE2_PROMPT_VERSION, run_triage_pipeline_for_state
@@ -245,6 +246,7 @@ def _ensure_dossier(state: dict, esr_id: str) -> dict:
 def with_triage_view(state: dict) -> dict:
     rows = []
     active_esr_ids: dict[str, str] = {}
+    stage_entry_at_by_esr: dict[str, str] = {}
 
     for work in state.get("workItemsById", {}).values():
         if work.get("stage") != "Medical Triage" or work.get("status") in {"completed", "cancelled"}:
@@ -256,6 +258,10 @@ def with_triage_view(state: dict) -> dict:
         if item.get("status") not in TRIAGE_ACTIVE_STATES or item.get("simulatedDisposition") == "cancelled":
             continue
         active_esr_ids.setdefault(esr["id"], work.get("priority", esr.get("priority", "routine")))
+        work_created_at = str(work.get("createdAt") or "")
+        current_entry_at = stage_entry_at_by_esr.get(esr["id"], "")
+        if esr["id"] not in stage_entry_at_by_esr or (work_created_at and work_created_at < current_entry_at):
+            stage_entry_at_by_esr[esr["id"]] = work_created_at
 
         dossier = _ensure_dossier(state, esr["id"])
         packet = (dossier.get("contentionsById") or {}).get(item["id"], {})
@@ -297,7 +303,11 @@ def with_triage_view(state: dict) -> dict:
     # Build case-grouped Stage 2 view (including approved contentions on active triage cases)
     rows_by_contention = {r["contentionId"]: r for r in rows}
     cases_by_esr: dict[str, dict] = {}
-    queue_order = list(active_esr_ids.keys())
+    queue_order = sorted(
+        active_esr_ids,
+        key=lambda esr_id: (stage_entry_at_by_esr.get(esr_id, ""), esr_id),
+        reverse=True,
+    )
 
     for esr_id in queue_order:
         esr = state["esrsById"][esr_id]
@@ -412,11 +422,11 @@ def read_plan(payload: object, item: dict, dossier_packet: dict | None = None) -
     try:
         plan = Plan.model_validate(payload)
     except ValidationError as exc:
-        raise HTTPException(422, "Enter a valid examination plan.") from exc
+        raise PublicError(422, "Enter a valid examination plan.") from exc
     is_dynamic = plan.examCode == "dynamic"
     mapping = _dynamic_mapping_for_item(item, dossier_packet) if is_dynamic else EXAM_CATALOG.get(plan.examCode)
     if (plan.examCode and not mapping) or (not mapping and (plan.modality or plan.dbqs or plan.diagnostics)):
-        raise HTTPException(422, "Select an examination type from the catalog.")
+        raise PublicError(422, "Select an examination type from the catalog.")
     allowed_modalities = permitted_modalities(
         item, mapping[4],
         dossier_packet if mapping and (is_dynamic or plan.examCode == (dossier_packet or {}).get("examSuggestion", {}).get("examCode")) else None,
@@ -429,7 +439,7 @@ def read_plan(payload: object, item: dict, dossier_packet: dict | None = None) -
         or any(dbq not in allowed_dbqs for dbq in plan.dbqs)
         or any(diagnostic not in mapping[5] for diagnostic in plan.diagnostics)
     ):
-        raise HTTPException(422, "Use only DBQs, pathways, and diagnostics offered for this examination.")
+        raise PublicError(422, "Use only DBQs, pathways, and diagnostics offered for this examination.")
     plan.dbqs = list(dict.fromkeys(plan.dbqs))
     plan.diagnostics = list(dict.fromkeys(plan.diagnostics))
     plan.rationale = plan.rationale.strip()
@@ -438,25 +448,25 @@ def read_plan(payload: object, item: dict, dossier_packet: dict | None = None) -
 
 def apply_triage_command(state: dict, action: str, args: list, actor: str) -> dict:
     if len(args) != 2 or not isinstance(args[0], str):
-        raise HTTPException(422, "Select a contention and provide review details.")
+        raise PublicError(422, "Select a contention and provide review details.")
     item = state["contentionsById"].get(args[0])
     esr = state["esrsById"].get(item["esrId"]) if item else None
     if not esr or esr.get("workflowClosedAt") or esr["intakeStatus"] not in {"ready-for-triage", "completed"}:
-        raise HTTPException(422, "Intake must be validated before a contention can enter Triage.")
+        raise PublicError(422, "Intake must be validated before a contention can enter Triage.")
     if item["status"] not in TRIAGE_ACTIVE_STATES or item.get("simulatedDisposition") == "cancelled":
-        raise HTTPException(409, "This contention has already left Triage.")
+        raise PublicError(409, "This contention has already left Triage.")
     if item["status"] == "clarification-required" and action != "resumeTriageReview":
-        raise HTTPException(422, "Record the clarification response before continuing review.")
+        raise PublicError(422, "Record the clarification response before continuing review.")
 
     now = timestamp()
     value: dict = {}
     if action in {"requestTriageClarification", "resumeTriageReview"}:
         note = args[1].strip() if isinstance(args[1], str) else ""
         if not note or len(note) > 3000:
-            raise HTTPException(422, "Enter a clarification note of up to 3,000 characters.")
+            raise PublicError(422, "Enter a clarification note of up to 3,000 characters.")
         if action == "resumeTriageReview":
             if item["status"] != "clarification-required":
-                raise HTTPException(422, "No clarification is pending for this contention.")
+                raise PublicError(422, "No clarification is pending for this contention.")
             touch(item, now, status="in-review", clarificationReason=None, clarificationResponse=note)
             event = "triage-clarification-answered"
         else:
@@ -465,7 +475,7 @@ def apply_triage_command(state: dict, action: str, args: list, actor: str) -> di
     elif action == "escalateDistressAlert":
         note = args[1].strip() if isinstance(args[1], str) else ""
         if not note or len(note) > 3000:
-            raise HTTPException(422, "Record escalation details for the safety alert.")
+            raise PublicError(422, "Record escalation details for the safety alert.")
         dossier = state.get("triageDossiersByEsrId", {}).get(esr["id"])
         if dossier:
             for alert in dossier.get("distressAlerts", []):
@@ -478,7 +488,7 @@ def apply_triage_command(state: dict, action: str, args: list, actor: str) -> di
     elif action == "authorizeTriageAce":
         note = args[1].strip() if isinstance(args[1], str) else ""
         if not note or len(note) > 3000:
-            raise HTTPException(422, "Enter a clinical justification before authorizing ACE eligibility.")
+            raise PublicError(422, "Enter a clinical justification before authorizing ACE eligibility.")
         dossier = _ensure_dossier(state, esr["id"])
         packet = (dossier.get("contentionsById") or {}).get(item["id"], {})
         rules_eval = packet.get("rulesEval") or {}
@@ -506,14 +516,14 @@ def apply_triage_command(state: dict, action: str, args: list, actor: str) -> di
         else:
             docs = linked_documents(state, item)
             if not docs or (plan.modality == "ace-records-review" and not has_readable_evidence(docs)):
-                raise HTTPException(422, "Approval requires readable evidence linked to this contention.")
+                raise PublicError(422, "Approval requires readable evidence linked to this contention.")
             if not plan.examCode or not plan.modality or not note:
-                raise HTTPException(422, "Select an examination, pathway, and at least one DBQ, and record your rationale.")
+                raise PublicError(422, "Select an examination, pathway, and at least one DBQ, and record your rationale.")
             mapping = _dynamic_mapping_for_item(item, packet) if plan.examCode == "dynamic" else EXAM_CATALOG[plan.examCode]
             if mapping[3] and mapping[3] not in plan.dbqs and plan.examCode != "dynamic":
-                raise HTTPException(422, "Include the primary DBQ required for this examination.")
+                raise PublicError(422, "Include the primary DBQ required for this examination.")
             if not plan.dbqs:
-                raise HTTPException(422, "Include at least one DBQ for this examination.")
+                raise PublicError(422, "Include at least one DBQ for this examination.")
 
             # Enforce authoritative VA ESR pathway instruction when present
             va_pathway = rules_eval.get("vaSpecifiedPathway") or ""
@@ -528,14 +538,14 @@ def apply_triage_command(state: dict, action: str, args: list, actor: str) -> di
             req_canon = [label for name in item.get("requestedDbqNames", []) if (label := requested_form_label(name))]
             if is_bva and req_canon and not all(req in plan.dbqs for req in req_canon):
                 if not (plan.scopeChangeAuthorized and plan.remandAuthorizationReference.strip()):
-                    raise HTTPException(
+                    raise PublicError(
                         422,
                         "BVA Remand claims require preserving all VA-requested DBQs unless structured scope-change authorization and reference are recorded.",
                     )
 
             # Enforce verified VA rules or VA clarification uniformly (production-only standard)
             if rules_eval.get("ruleVerificationStatus") == "unverified-requires-review":
-                raise HTTPException(
+                raise PublicError(
                     422,
                     "Verified applicable VA rules or VA clarification are required before approval.",
                 )

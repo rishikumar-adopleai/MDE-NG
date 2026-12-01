@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  ChevronRight,
   ClipboardCheck,
   FileText,
   ListChecks,
@@ -12,16 +13,57 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { EvidenceDocument, QAFinding } from '../domain/model';
+import type { EvidenceDocument, QAAuditCitedSource, QAFinding } from '../domain/model';
 import type { qaView } from '../../server/stageViews';
-import { EvidenceRecords } from './ClinicalPage';
 import { SourceDrawer, type SourceTarget } from './TriagePage';
-import { formVersionLabel, formatWorkspaceCopy } from './presentation';
+import { documentName, formatCategory, formVersionLabel, formatWorkspaceCopy } from './presentation';
 import { ActionFeedback, dateLabel, resultEntityId, StageActions, StageBlock, StageHandoff, StageWorkbench, useStageAction, type StageProps } from './StageWorkbench';
 import { Status } from './shared';
+import './qa-review.css';
 
 type QADetail = ReturnType<typeof qaView>;
 const labelFor = (value: string) => value.replaceAll('-', ' ');
+
+type QASource = SourceTarget & { key: string; detail: string };
+
+function citationSources(
+  sources: QAAuditCitedSource[] | undefined,
+  documents: Record<string, EvidenceDocument>,
+): QASource[] {
+  return (sources ?? []).map(source => {
+    const title = source.documentTitle.replace(/^Stage 2 Fact:\s*/i, '').trim();
+    const isInternalTitle = [source.documentId, source.sourceId].includes(title) || /^fact-doc-/i.test(title);
+    const documentTitle = documentName(documents[source.documentId]?.title || (!isInternalTitle && title) || 'Clinical evidence');
+    return {
+      key: `${source.sourceId}:${source.documentId}:${source.pageNumber}`,
+      documentId: source.documentId,
+      documentTitle,
+      pageNumber: source.pageNumber,
+      citationLabel: `${documentTitle} · Page ${source.pageNumber}`,
+      detail: `Page ${source.pageNumber}`,
+      fallbackExcerpt: source.excerpt,
+    };
+  });
+}
+
+function QASourceList({ sources, label, onOpenSource }: {
+  sources: QASource[];
+  label: string;
+  onOpenSource: (target: SourceTarget) => void;
+}) {
+  return <ul className="qa-source-list" aria-label={label}>
+    {sources.map(source => <li key={source.key}>
+      <button type="button" className="qa-source-button" onClick={() => onOpenSource(source)}>
+        <span className="qa-source-icon"><FileText size={16} aria-hidden="true" /></span>
+        <span className="qa-source-copy">
+          <strong>{source.documentTitle}</strong>
+          <small>{source.detail}</small>
+        </span>
+        <ChevronRight size={16} aria-hidden="true" />
+      </button>
+    </li>)}
+  </ul>;
+}
 
 function ReviewerFinding({
   finding,
@@ -34,7 +76,8 @@ function ReviewerFinding({
   onCorrection: (entityId?: string) => void;
   onOpenSource: (target: SourceTarget) => void;
 }) {
-  const { requestCorrection, resolveQAFinding } = useWorkspace();
+  const { state, requestCorrection, resolveQAFinding } = useWorkspace();
+  const sources = citationSources(finding.citedSources, state?.evidenceDocumentsById ?? {});
   const { pending, feedback, execute } = useStageAction();
   const [comment, setComment] = useState('');
   const actionable = ['open', 'correction-requested'].includes(finding.status);
@@ -53,28 +96,7 @@ function ReviewerFinding({
     </div>
     <p>{formatWorkspaceCopy(finding.sectionReference)} · {labelFor(finding.status)}</p>
     {finding.comments.length > 0 && <p>{finding.comments.at(-1)}</p>}
-    {finding.citedSources && finding.citedSources.length > 0 && (
-      <div className="triage-citation-row" style={{ marginTop: 6, marginBottom: 6 }}>
-        {finding.citedSources.map(src => (
-          <button
-            key={`${src.sourceId}:${src.documentId}:${src.pageNumber}`}
-            type="button"
-            className="triage-citation-chip"
-            onClick={() =>
-              onOpenSource({
-                documentId: src.documentId,
-                documentTitle: src.documentTitle,
-                pageNumber: src.pageNumber,
-                citationLabel: src.citationLabel,
-                fallbackExcerpt: src.excerpt,
-              })
-            }
-          >
-            <FileText size={13} /> [{src.sourceId}] {src.citationLabel}
-          </button>
-        ))}
-      </div>
-    )}
+    {sources.length > 0 && <QASourceList sources={sources} label="Cited evidence" onOpenSource={onOpenSource} />}
     <details><summary>{actionable ? 'Review & disposition finding' : 'Disposition history'}</summary>
       <ol className="stage-list">{finding.resolutionHistory.map((event, index) => <li key={index}>{dateLabel(event.at)} · {labelFor(event.status)} · {event.comment}</li>)}</ol>
       {actionable && <>
@@ -118,7 +140,7 @@ function ReviewReport({
   onCorrection: (entityId?: string) => void;
   onOpenSource: (target: SourceTarget) => void;
 }) {
-  const { runQAChecklist, runQAAudit, approveQAReview, addQAFinding } = useWorkspace();
+  const { state, runQAChecklist, runQAAudit, approveQAReview, addQAFinding } = useWorkspace();
   const { pending, feedback, execute } = useStageAction();
   const { review, dbq, current, fields } = detail;
   const [section, setSection] = useState<'report' | 'checks' | 'findings'>('report');
@@ -129,9 +151,38 @@ function ReviewReport({
   const autoAuditRequestedRef = useRef<string>('');
   const prior = detail.versions.find(item => item.id === comparison);
   const checks = review.checks ?? [];
-  const passedChecksCount = checks.filter(c => c.status === 'passed' || c.status === 'not-applicable').length;
+  const isCheckDispositioned = (check: (typeof checks)[number]) => {
+    if (check.status === 'passed' || check.status === 'not-applicable') return true;
+    if (check.status === 'failed') return false;
+    const relFindings = detail.findings.filter(f => f.checkKey === check.key || (check.ruleId && f.ruleId === check.ruleId));
+    return relFindings.length > 0 && relFindings.every(f => f.status === 'resolved');
+  };
+  const passedChecksCount = checks.filter(isCheckDispositioned).length;
   const openBlockingCount = detail.findings.filter(f => ['blocking', 'review'].includes(f.severity) && ['open', 'correction-requested'].includes(f.status)).length;
   const aiAudit = review.aiAudit;
+  const documents = state?.evidenceDocumentsById ?? {};
+  const auditSources = citationSources(aiAudit?.citedSources, documents);
+  const linkedSources = detail.evidence.map(doc => {
+    const firstSource = doc.sources[0];
+    const document = documents[doc.id];
+    const documentTitle = documentName(doc.title);
+    const pageNumber = firstSource?.page;
+    const pageCount = document?.pageCount;
+    const metadata = [
+      document?.category && formatCategory(document.category),
+      pageCount ? `${pageCount} ${pageCount === 1 ? 'page' : 'pages'}` : '',
+    ].filter(Boolean).join(' · ');
+    return {
+      key: doc.id,
+      documentId: doc.id,
+      documentTitle,
+      pageNumber,
+      citationLabel: pageNumber ? `${documentTitle} · Page ${pageNumber}` : documentTitle,
+      detail: metadata || 'Linked document',
+      fallbackExcerpt: firstSource?.text,
+      pages: doc.sources,
+    };
+  });
   const coverage = review.evidenceCoverage;
   const aiNeedsManualOverride = Boolean(aiAudit && (['failed', 'partial'].includes(aiAudit.status ?? '') || aiAudit.manualReviewRequired));
   const quarantinedFiles = review.quarantinedPrivacyFiles ?? [];
@@ -152,9 +203,9 @@ function ReviewReport({
     const value = result.value;
     onApproved(Boolean(value && typeof value === 'object' && 'packageReady' in value && value.packageReady), resultEntityId(value));
   });
-  return <>
+  return <div className="qa-report">
     {review.isVaReportFix && (
-      <div className="triage-distress-banner" role="alert" style={{ marginBottom: 12 }}>
+      <div className="triage-distress-banner" role="alert">
         <ShieldAlert size={20} />
         <div>
           <strong>VA Report Fix Requested · Priority Top of Queue</strong>
@@ -164,7 +215,7 @@ function ReviewReport({
     )}
 
     {review.isStale && (
-      <div className="triage-stale-banner" role="alert" style={{ marginBottom: 12 }}>
+      <div className="triage-stale-banner" role="alert">
         <AlertTriangle size={18} />
         <div>
           <strong>QA Review Stale · Re-evaluation Required</strong>
@@ -173,14 +224,18 @@ function ReviewReport({
       </div>
     )}
 
-    <div className="triage-summary-section" style={{ marginBottom: 14, padding: '14px 16px', background: '#f8fbf9', borderRadius: 12, border: '1px solid #d5e5dd' }}>
-      <div className="triage-section-head" style={{ marginBottom: 8 }}>
-        <h3 style={{ display: 'flex', alignItems: 'center', gap: 6, margin: 0, fontSize: 14 }}>
-          <Lock size={15} /> Locked Signed Revision {current.versionNumber} · Automated VA Rules &amp; Clinical Audit
-        </h3>
-        <div className="triage-overview-actions">
+    <section className="qa-audit" aria-label="VA rules and clinical audit">
+      <header className="qa-audit-header">
+        <div className="qa-audit-title">
+          <span className="qa-source-icon"><Lock size={16} aria-hidden="true" /></span>
+          <div>
+            <h3>VA rules and clinical audit</h3>
+            <p>Signed revision {current.versionNumber} · Locked</p>
+          </div>
+        </div>
+        <div className="qa-audit-actions">
           <Status
-            text={checks.length ? `${passedChecksCount}/${checks.length} Rules Satisfied` : review.qaProcessing?.status === 'queued' ? 'Audit Queued' : 'Not Audited'}
+            text={checks.length ? `${passedChecksCount}/${checks.length} rules satisfied` : review.qaProcessing?.status === 'queued' ? 'Audit queued' : 'Audit pending'}
             tone={checks.length > 0 && passedChecksCount === checks.length && openBlockingCount === 0 && !review.isStale ? 'green' : openBlockingCount > 0 || review.isStale ? 'red' : 'amber'}
           />
           <button
@@ -189,64 +244,43 @@ function ReviewReport({
             disabled={isAuditing}
             onClick={() => void execute(() => runQAAudit(review.id, true))}
           >
-            <RefreshCw size={14} /> {isAuditing ? 'Auditing…' : 'Refresh QA Audit'}
+            <RefreshCw size={14} /> {isAuditing ? 'Auditing…' : 'Refresh QA audit'}
           </button>
         </div>
-      </div>
-      {dbq.localAttestation && (
-        <p className="stage-muted" style={{ margin: '0 0 8px', fontSize: 12 }}>
-          <strong>Signing Clinician:</strong> {dbq.localAttestation.examinerName} ({dbq.localAttestation.credentials.join(', ')}) · Independent QA reviewer verification active
-        </p>
-      )}
-      {coverage && (
-        <p className="stage-muted" style={{ margin: '0 0 8px', fontSize: 12 }}>
-          <strong>Evidence Coverage:</strong> {coverage.processedCount}/{coverage.availableCount} processed · {coverage.relevantToExamCount} relevant to exam · {coverage.aiReviewedCount} AI-reviewed ({coverage.batchesSucceeded}/{coverage.batchesPlanned} batches)
-          {coverage.humanInspectionRequiredCount > 0 ? ` · ${coverage.humanInspectionRequiredCount} human inspection needed` : ''}
-          {coverage.unavailableOrUnreadableCount > 0 ? ` · ${coverage.unavailableOrUnreadableCount} unreadable/pending` : ''}
-        </p>
-      )}
+      </header>
+      {(dbq.localAttestation || coverage) && <dl className="qa-audit-metadata">
+        {dbq.localAttestation && <div>
+          <dt>Signing clinician</dt>
+          <dd>{[dbq.localAttestation.examinerName, ...dbq.localAttestation.credentials].join(' · ')}</dd>
+        </div>}
+        {coverage && <div>
+          <dt>Evidence coverage</dt>
+          <dd>{[
+            `${coverage.processedCount}/${coverage.availableCount} processed`,
+            `${coverage.relevantToExamCount} relevant to exam`,
+            `${coverage.aiReviewedCount} AI-reviewed (${coverage.batchesSucceeded}/${coverage.batchesPlanned} batches)`,
+            coverage.humanInspectionRequiredCount > 0 && `${coverage.humanInspectionRequiredCount} require human inspection`,
+            coverage.unavailableOrUnreadableCount > 0 && `${coverage.unavailableOrUnreadableCount} unreadable or pending`,
+          ].filter(Boolean).join(' · ')}</dd>
+        </div>}
+      </dl>}
       {aiAudit && (
-        <div style={{ marginTop: 8, padding: '10px 12px', background: '#fff', borderRadius: 8, border: aiNeedsManualOverride ? '1px solid #f59e0b' : '1px solid #e1ebe6' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 4 }}>
-            <strong style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <Sparkles size={14} /> AI Clinical Audit ({aiAudit.status ?? 'completed'} · {aiAudit.provider || 'Deterministic Rules Only'})
-            </strong>
-            <span style={{ fontSize: 11, color: '#64748b' }}>Advisory only · Never alters Pass/Fail rules</span>
-          </div>
-          <p style={{ margin: 0, fontSize: 13 }}>{aiAudit.summary}</p>
+        <div className={`qa-advisory${aiNeedsManualOverride ? ' is-attention' : ''}`}>
+          <header className="qa-advisory-header">
+            <h4><Sparkles size={15} aria-hidden="true" /> AI clinical audit</h4>
+            <span>Advisory only · {labelFor(aiAudit.status ?? 'completed')}</span>
+          </header>
+          <p>{aiAudit.summary}</p>
           {aiNeedsManualOverride && (
-            <p style={{ margin: '6px 0 0', fontSize: 12, color: '#b45309' }}>
-              Manual human QA inspection and explicit confirmation are required before approving this signed revision.
-            </p>
+            <p className="qa-advisory-warning">Complete and confirm a manual evidence review before approving this revision.</p>
           )}
-          {aiAudit.citedSources && aiAudit.citedSources.length > 0 && (
-            <div className="triage-citation-row" style={{ marginTop: 8 }}>
-              {aiAudit.citedSources.map(src => (
-                <button
-                  key={`${src.sourceId}:${src.documentId}:${src.pageNumber}`}
-                  type="button"
-                  className="triage-citation-chip"
-                  onClick={() =>
-                    onOpenSource({
-                      documentId: src.documentId,
-                      documentTitle: src.documentTitle,
-                      pageNumber: src.pageNumber,
-                      citationLabel: src.citationLabel,
-                      fallbackExcerpt: src.excerpt,
-                    })
-                  }
-                >
-                  <FileText size={13} /> [{src.sourceId}] {src.citationLabel}
-                </button>
-              ))}
-            </div>
-          )}
+          {auditSources.length > 0 && <QASourceList sources={auditSources} label="Cited evidence" onOpenSource={onOpenSource} />}
         </div>
       )}
-    </div>
+    </section>
 
     {quarantinedFiles.length > 0 && (
-      <div className="triage-stale-banner" role="status" style={{ marginBottom: 14 }}>
+      <div className="triage-stale-banner" role="status">
         <ShieldAlert size={16} />
         <div>
           <strong>Privacy Guard: Restricted Raw Psychological Material Quarantined (3-Year Local Storage)</strong>
@@ -266,10 +300,18 @@ function ReviewReport({
       <StageBlock title="Signed revision" description={`${dbq.formType} · Report revision ${current.versionNumber} · ${dbq.catalogReference ? `Catalog revision ${dbq.catalogReference.revisionId}` : formVersionLabel(current.formVersion)}`}>
         {dbq.localAttestation && <p className="stage-muted">{dbq.localAttestation.examinerName} · {dbq.localAttestation.credentials.join(', ')} · {dateLabel(dbq.localAttestation.at)}</p>}
         {detail.versions.length > 1 && <label className="intake-field">Compare with earlier revision<select value={comparison} onChange={event => setComparison(event.target.value)}><option value="">Current revision only</option>{detail.versions.filter(item => item.id !== current.id).map(item => <option key={item.id} value={item.id}>Revision {item.versionNumber}</option>)}</select></label>}
-        <ul className="stage-records">{fields.map(field => <li key={field.key}>
-          <b>{field.label}</b><p>{String(current.values[field.key] ?? '—')}</p>
-          {prior && prior.values[field.key] !== current.values[field.key] && <p className="stage-muted">Revision {prior.versionNumber} · {String(prior.values[field.key] ?? '—')}</p>}
-        </li>)}</ul>
+        <dl className="qa-signed-fields">{fields.map(field => (
+          <div key={field.key}>
+            <dt>{field.label}</dt>
+            <dd>{String(current.values[field.key] ?? '—')}</dd>
+            {prior && prior.values[field.key] !== current.values[field.key] && (
+              <dd className="qa-prior-value">
+                <strong>Revision {prior.versionNumber}</strong>
+                <p>{String(prior.values[field.key] ?? '—')}</p>
+              </dd>
+            )}
+          </div>
+        ))}</dl>
         {Boolean((dbq as unknown as { draftMedicalReview?: { summary?: string } }).draftMedicalReview?.summary) && (
           <details style={{ marginTop: 10 }}>
             <summary>Stage 4 Clinician Medical Review Summary</summary>
@@ -278,39 +320,25 @@ function ReviewReport({
         )}
       </StageBlock>
       <StageBlock title="Linked source evidence">
-        <div className="triage-citation-row" style={{ marginBottom: 10 }}>
-          {detail.evidence.map(doc => (
-            <button
-              key={doc.id}
-              type="button"
-              className="triage-citation-chip"
-              onClick={() =>
-                onOpenSource({
-                  documentId: doc.id,
-                  documentTitle: doc.title,
-                  pageNumber: 1,
-                  citationLabel: `${doc.title} · p. 1`,
-                })
-              }
-            >
-              <FileText size={13} /> Inspect {doc.title}
-            </button>
-          ))}
-        </div>
-        <EvidenceRecords evidence={detail.evidence} />
+        {linkedSources.length > 0
+          ? <QASourceList sources={linkedSources} label="Linked source evidence" onOpenSource={onOpenSource} />
+          : <p className="stage-muted">No source documents are linked to this report.</p>}
       </StageBlock>
     </>}
     {section === 'checks' && <StageBlock title="VA Contract & Deterministic Rule Scorecard" description="Checks required fields, clinician sign-off, license/NPI/portability & VA C&P training validity on the exam date, forbidden commentary context, raw/uncertain psych quarantine, 24h/48h labs & safety alerts, ACE remarks, Veteran/ESR identity, and BVA scope.">
       {!!checks.length && <ul className="stage-records">{checks.map(check => {
+        const dispositioned = isCheckDispositioned(check) && (check.status === 'unable-to-verify' || check.status === 'human-review-required');
         const badgeText =
           check.status === 'passed' ? 'Passed' :
           check.status === 'not-applicable' ? 'Not Applicable' :
+          dispositioned ? (check.status === 'unable-to-verify' ? 'Unable to Verify (Dispositioned)' : 'Human Review (Dispositioned)') :
           check.status === 'human-review-required' ? 'Human Review Required' :
           check.status === 'unable-to-verify' ? 'Unable to Verify' :
           'Failed (Blocking)';
         const badgeTone =
           check.status === 'passed' ? 'green' :
           check.status === 'not-applicable' ? 'slate' :
+          dispositioned ? 'green' :
           check.status === 'failed' ? 'red' :
           'amber';
         return <li key={check.key}>
@@ -373,7 +401,7 @@ function ReviewReport({
         </>;
       })()}
     </div>
-  </>;
+  </div>;
 }
 
 export function QAPage(props: StageProps) {
@@ -382,7 +410,8 @@ export function QAPage(props: StageProps) {
   const [sourceDrawer, setSourceDrawer] = useState<SourceTarget>();
   const drawerDocs: EvidenceDocument[] = sourceDrawer
     ? Object.values(state?.evidenceDocumentsById ?? {}).filter(
-        d => d.id === sourceDrawer.documentId || d.title === sourceDrawer.documentTitle,
+        d => d.esrId === sourceDrawer.esrId &&
+          (d.id === sourceDrawer.documentId || d.title === sourceDrawer.documentTitle),
       )
     : [];
   return <>
@@ -394,7 +423,7 @@ export function QAPage(props: StageProps) {
       render={(detail: QADetail) => (
         <ReviewReport
           detail={detail}
-          onOpenSource={setSourceDrawer}
+          onOpenSource={target => setSourceDrawer({ ...target, esrId: detail.review.esrId })}
           onCorrection={entityId => setHandoff({ esrId: detail.review.esrId, type: 'correction', entityId })}
           onApproved={(packageReady, entityId) => setHandoff({ esrId: detail.review.esrId, type: packageReady ? 'ready' : 'approved', entityId })}
         />

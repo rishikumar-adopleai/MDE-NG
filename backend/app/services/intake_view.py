@@ -96,7 +96,8 @@ def with_intake_views(state: dict) -> dict:
             example_ids.add(esr["id"])
             veteran_id = esr["veteranId"]
             name, initials = example_claimant(esr["id"])
-            veterans[veteran_id] = {**veterans[veteran_id], "displayName": name, "initials": initials}
+            if veteran_id in veterans:
+                veterans[veteran_id] = {**veterans[veteran_id], "displayName": name, "initials": initials}
 
     views = {}
     queue_order = sorted(queue_ids, key=lambda key: (key not in example_ids, state["esrsById"][key]["receivedAt"], key),
@@ -104,7 +105,7 @@ def with_intake_views(state: dict) -> dict:
     for esr_id in queue_order:
         esr = state["esrsById"][esr_id]
         documents = [
-            state["evidenceDocumentsById"][key] for key in esr["evidenceDocumentIds"]
+            state["evidenceDocumentsById"][key] for key in esr.get("evidenceDocumentIds", [])
             if key in state["evidenceDocumentsById"]
         ]
         issues = sorted(exceptions[esr_id], key=lambda issue: issue.get("createdAt", ""))

@@ -9,7 +9,9 @@ export const getExaminationsByESR = (state: WorkspaceState, esrId: EntityId) => 
 export const getAppointmentsByExamination = (state: WorkspaceState, examinationId: EntityId) => Object.values(state.appointmentsById).filter((item) => item.examinationId === examinationId);
 export const getDBQsByExamination = (state: WorkspaceState, examinationId: EntityId) => Object.values(state.dbqsById).filter((item) => item.examinationId === examinationId);
 export const getDBQsByESR = (state: WorkspaceState, esrId: EntityId) => Object.values(state.dbqsById).filter((item) => item.esrId === esrId);
-export const getWorkItemsByStage = (state: WorkspaceState, stage: StageKey) => Object.values(state.workItemsById).filter((item) => item.stage === stage && item.status !== 'completed' && item.status !== 'cancelled');
+export const getWorkItemsByStage = (state: WorkspaceState, stage: StageKey) => Object.values(state.workItemsById)
+  .filter((item) => item.stage === stage && item.status !== 'completed' && item.status !== 'cancelled')
+  .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
 export const getQAFindingById = (state: WorkspaceState, findingId: EntityId) => state.qaFindingsById[findingId];
 export const getDeliveryEventsByPackage = (state: WorkspaceState, packageId: EntityId) => Object.values(state.deliveryEventsById).filter((item) => item.packageId === packageId).sort((a, b) => a.recordedAt.localeCompare(b.recordedAt));
 export const getAIInsight = (state: WorkspaceState, esrId: EntityId, stage: StageKey) => Object.values(state.aiInsightsById).find((item) => item.esrId === esrId && item.stage === stage);
@@ -109,25 +111,18 @@ export function refreshWorkItems(state: WorkspaceState, now = new Date().toISOSt
     }
   });
 
-  // Ensure incoming VA Rework ESRs awaiting assessment / clarification / deferred exam surface in VA Delivery & Review even before a package exists
+  // Ensure incoming VA Rework ESRs awaiting assessment or clarification surface in VA Delivery & Review
   Object.values(state.esrsById).forEach((esr) => {
     if (esr.esrType !== 'rework' || esr.workflowClosedAt) return;
     const hasOpenPkg = Object.values(state.resultsPackagesById).some((p) => p.esrId === esr.id && p.preparationStatus !== 'closed');
     if (hasOpenPkg) return;
     const rd = esr.reworkDetails;
+    if (rd?.assessmentStatus === 'assessed' && rd?.reworkRoute !== 'pending-clarification') return;
     const label = rd?.assessmentStatus === 'pending-assessment'
       ? `Assess VA Rework ESR (${rd.reworkCategory})`
-      : rd?.reworkRoute === 'pending-clarification'
-        ? 'Rework Pending VA Clarification'
-        : rd?.reworkRoute === 'additional-exam-deferred'
-          ? 'Rework Additional Exam (Deferred)'
-          : 'Rework in Progress';
-    const isBlocked = rd?.reworkRoute === 'pending-clarification' || rd?.reworkRoute === 'additional-exam-deferred';
-    const blocking = rd?.reworkRoute === 'pending-clarification'
-      ? ['Awaiting VA clarification before routing']
-      : rd?.reworkRoute === 'additional-exam-deferred'
-        ? ['Additional examination flagged as deferred in demo']
-        : [];
+      : 'Rework Pending VA Clarification';
+    const isBlocked = rd?.reworkRoute === 'pending-clarification';
+    const blocking = isBlocked ? ['Awaiting VA clarification before routing'] : [];
     openWorkItem(state, makeBase(esr.id, esr.id, 'esr', 'VA Delivery & Review', label, esr.priority, blocking, isBlocked ? 'blocked' : 'queued'), now, next);
   });
 

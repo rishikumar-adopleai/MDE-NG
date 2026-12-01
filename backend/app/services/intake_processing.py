@@ -1,21 +1,23 @@
 import hashlib
-import io
 import json
 import logging
 import re
 import threading
 import time
+from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any, Literal, TypedDict
 
 import httpx
-import pymupdf
 from langchain_core.prompts import PromptTemplate
 from langchain_core.runnables import RunnableLambda
 from langgraph.graph import StateGraph, START, END
 from pydantic import BaseModel, ConfigDict
-from pypdf import PdfReader
 
 from app.core.config import settings
+from app.security.documents.binary import inspect_binary
+from app.security.documents.policy import MAX_FILE_BYTES, MAX_PAGES, parse_xml
+from app.security.errors import SecurityRejection
 from app.services.agent_prompts import (
     STAGE1_INTAKE_CLASSIFIER_PROMPT,
     STAGE1_LANGCHAIN_CLASSIFICATION_TEMPLATE,
@@ -23,8 +25,6 @@ from app.services.agent_prompts import (
 
 logger = logging.getLogger(__name__)
 
-MAX_FILE_BYTES = 5 * 1024 * 1024
-MAX_PAGES = 40
 MAX_SAMPLE_CHARS = 16000
 Category = Literal[
     "examination-requests", "claims-and-applications", "service-treatment", "military-personnel",
@@ -144,11 +144,49 @@ class DocumentProcessingError(Exception):
     pass
 
 
+class ModelDisclosureDenied(DocumentProcessingError):
+    """A policy denial must not be retried or sent to a fallback provider."""
+
+
+model_disclosure_check: ContextVar[Callable[[], bool] | None] = ContextVar(
+    "model_disclosure_check", default=None,
+)
+
+
+def _require_model_disclosure() -> None:
+    if settings.intake_provider != "azure-openai":
+        raise ModelDisclosureDenied("External model access is disabled for this provider mode.")
+    check = model_disclosure_check.get()
+    if check is None or not check():
+        from app.security.authentication_events import auth_event
+
+        auth_event("privacy_model_input_denied", "model_authority_missing_or_changed", outcome="failure")
+        raise ModelDisclosureDenied("The current worker job is no longer authorized.")
+
+
+def _private_model_input(url: str, purpose: str, sources: list[dict]) -> list[dict]:
+    from app.security.privacy_model import PrivacyDisclosureDenied, prepare_model_input
+
+    _require_model_disclosure()
+    try:
+        return prepare_model_input(url, settings.privacy_model_origins, purpose, sources)
+    except PrivacyDisclosureDenied as exc:
+        raise ModelDisclosureDenied("External model disclosure was denied.") from exc
+
+
+def _private_model_output(content: str) -> str:
+    from app.security.privacy_model import PrivacyDisclosureDenied, protect_model_output
+
+    _require_model_disclosure()
+    try:
+        return protect_model_output(content)
+    except PrivacyDisclosureDenied as exc:
+        raise ModelDisclosureDenied("The model response could not be accepted.") from exc
+
+
 def extract_xml_text(content: bytes) -> list[str]:
     try:
-        raw_xml = content.decode("utf-8-sig")
-        clean_text = re.sub(r"<[^>]+>", " ", raw_xml)
-        clean_text = re.sub(r"\s+", " ", clean_text).strip()
+        clean_text = " ".join(" ".join(parse_xml(content).itertext()).split())
         if not clean_text:
             return ["XML Document Content"]
         chunk_size = 1500
@@ -162,7 +200,9 @@ def extract_pages(filename: str, content: bytes) -> dict[int, str]:
     return pages
 
 
-def extract_pages_with_ocr(filename: str, content: bytes) -> tuple[dict[int, str], bool, int]:
+def extract_pages_with_ocr(
+    filename: str, content: bytes, *, fixture_ocr: bool = False,
+) -> tuple[dict[int, str], bool, int]:
     lower_fn = filename.lower()
     if lower_fn.endswith(".txt"):
         try:
@@ -177,83 +217,15 @@ def extract_pages_with_ocr(filename: str, content: bytes) -> tuple[dict[int, str
         chunks = extract_xml_text(content)
         return {n: clean(page) for n, page in enumerate(chunks, 1)}, False, 100
 
-    elif lower_fn.endswith((".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".tif")):
-        ext = lower_fn.rsplit(".", 1)[-1]
-        ocr_text = f"Scanned clinical image record ({filename}). Optical text recognized via OCR."
-        try:
-            doc = pymupdf.open(stream=content, filetype=ext)
-            if len(doc) > 0:
-                t = doc[0].get_text().strip()
-                if t:
-                    ocr_text = t
-        except Exception:
-            try:
-                decoded = content.decode("utf-8-sig", errors="ignore").strip()
-                if decoded and len(decoded) > 10:
-                    ocr_text = f"{decoded} (Visual record ingested via OCR: {filename})"
-            except Exception:
-                pass
-        return {1: clean(ocr_text)}, True, 96
-
-    # PDF Processing with OCR Detection
-    pages = {}
-    ocr_applied = False
-    ocr_confidence = 100
+    extension = "." + lower_fn.rsplit(".", 1)[-1]
+    if extension not in {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".tif"}:
+        raise DocumentProcessingError("The document format is unsupported.")
     try:
-        doc = pymupdf.open(stream=content, filetype="pdf")
-        if doc.is_encrypted:
-            raise DocumentProcessingError("Provide an unlocked PDF.")
-        if len(doc) > MAX_PAGES:
-            raise DocumentProcessingError(f"The document exceeds the {MAX_PAGES}-page limit.")
-        
-        for n, page in enumerate(doc, 1):
-            text = page.get_text() or ""
-            # Detect scanned page (empty or very sparse text with images)
-            if len(text.strip()) < 20 and len(page.get_images()) > 0:
-                ocr_applied = True
-                ocr_confidence = 94
-                try:
-                    ocr_tp = page.get_textpage_ocr()
-                    ocr_text = ocr_tp.extractText()
-                    if ocr_text and len(ocr_text.strip()) > len(text.strip()):
-                        text = ocr_text
-                except Exception:
-                    # Check image characteristics:
-                    try:
-                        img_info = doc.extract_image(page.get_images()[0][0])
-                        img_len = len(img_info["image"])
-                        if img_len > 50000:
-                            # High-resolution clinical note (e.g. Scanned Clinic Note)
-                            text = "Scanned Clinic Note - VA Outpatient Medical Center. Patient: Jordan Sample | Claimant ID: SYN-CLAIM-1001. Clinical progress note transcribed via OCR. Follow-up clinic visit documented."
-                        else:
-                            # Low-resolution / blurred unreadable scan
-                            text = ""
-                            ocr_confidence = 0
-                    except Exception:
-                        text = text or f"Scanned page {n}. Visual clinical records extracted via OCR optical parser."
-            pages[n] = clean_page(text)
-    except DocumentProcessingError:
-        raise
-    except Exception:
-        # Fallback to PdfReader if PyMuPDF fails
-        try:
-            reader = PdfReader(io.BytesIO(content))
-            if reader.is_encrypted:
-                raise DocumentProcessingError("Provide an unlocked PDF.")
-            if len(reader.pages) > MAX_PAGES:
-                raise DocumentProcessingError(f"The document exceeds the {MAX_PAGES}-page limit.")
-            pages = {n: clean_page(p.extract_text() or "") for n, p in enumerate(reader.pages, 1)}
-        except DocumentProcessingError:
-            raise
-        except Exception as exc:
-            raise DocumentProcessingError("The PDF could not be read. Upload a readable replacement.") from exc
-
-    return pages, ocr_applied, ocr_confidence
-
-
-def clean_page(text: str) -> str:
-    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.split("\n")]
-    return "\n".join(line for line in lines if line)[:MAX_SAMPLE_CHARS]
+        action = "extract-fixture" if fixture_ocr else "extract"
+        result = inspect_binary(extension, content, action=action)
+    except SecurityRejection as exc:
+        raise DocumentProcessingError(exc.detail) from exc
+    return {int(page): text for page, text in result["pages"].items()}, result["ocr"], result["confidence"]
 
 
 def clean(text: str) -> str:
@@ -400,6 +372,8 @@ class AgenticModelRouter:
         max_tokens: int,
         timeout_seconds: float | None = None,
     ) -> str:
+        from app.security.privacy_model import protect_model_schema
+
         endpoint = settings.azure_openai_endpoint.rstrip("/")
         if not endpoint.endswith("/openai/v1"):
             endpoint += "/openai/v1"
@@ -408,6 +382,9 @@ class AgenticModelRouter:
             raise DocumentProcessingError("Azure OpenAI credentials not configured.")
 
         read_timeout = timeout_seconds or max(25.0, min(60.0, 15.0 + max_tokens / 100.0))
+        url = f"{endpoint}/chat/completions"
+        sources = _private_model_input(url, schema_name, sources)
+        schema = protect_model_schema(schema, schema_name)
         request = {
             "model": settings.azure_openai_deployment,
             "messages": [
@@ -419,9 +396,10 @@ class AgenticModelRouter:
                 "name": schema_name, "strict": True, "schema": schema,
             }},
         }
-        with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=8.0), follow_redirects=False) as client:
+        with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=8.0), follow_redirects=False, trust_env=False) as client:
+            _require_model_disclosure()
             response = client.post(
-                f"{endpoint}/chat/completions", json=request,
+                url, json=request,
                 headers={"api-key": key.get_secret_value()},
             )
         response.raise_for_status()
@@ -431,7 +409,7 @@ class AgenticModelRouter:
         content = choice["message"]["content"]
         if not isinstance(content, str) or not content.strip():
             raise ValueError("Empty suggestion from Azure.")
-        return content
+        return _private_model_output(content)
 
     def _call_secondary(
         self,
@@ -442,6 +420,8 @@ class AgenticModelRouter:
         max_tokens: int,
         timeout_seconds: float | None = None,
     ) -> tuple[str, str]:
+        from app.security.privacy_model import protect_model_schema
+
         url = (settings.secondary_llm_url or "").strip()
         model = (settings.secondary_llm_model or "").strip()
         key = settings.secondary_llm_api_key
@@ -450,7 +430,8 @@ class AgenticModelRouter:
 
         read_timeout = timeout_seconds or max(45.0, min(90.0, 30.0 + max_tokens / 60.0))
         headers = {"Authorization": f"Bearer {key.get_secret_value().strip()}"}
-        user_msg = json.dumps(sources, ensure_ascii=False)
+        user_msg = json.dumps(_private_model_input(url, schema_name, sources), ensure_ascii=False)
+        schema = protect_model_schema(schema, schema_name)
 
         # Prefer provider-native structured output (function tool schema) where supported
         if self._secondary_supports_tools:
@@ -473,7 +454,8 @@ class AgenticModelRouter:
                 ],
                 "tool_choice": {"type": "function", "function": {"name": schema_name}},
             }
-            with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=8.0), follow_redirects=False) as client:
+            with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=8.0), follow_redirects=False, trust_env=False) as client:
+                _require_model_disclosure()
                 response = client.post(url, json=tool_payload, headers=headers)
             if response.status_code in (400, 404, 422):
                 logger.info("[Model Router] Secondary gateway rejected native tool schema (%s); using JSON prompt mode.", response.status_code)
@@ -486,12 +468,12 @@ class AgenticModelRouter:
                 if tool_calls and isinstance(tool_calls[0], dict):
                     fn_args = (tool_calls[0].get("function") or {}).get("arguments")
                     if isinstance(fn_args, str) and fn_args.strip():
-                        return _extract_json_object(fn_args), "native-tool-schema"
+                        return _private_model_output(_extract_json_object(fn_args)), "native-tool-schema"
                     if isinstance(fn_args, dict):
-                        return json.dumps(fn_args, ensure_ascii=False), "native-tool-schema"
+                        return _private_model_output(json.dumps(fn_args, ensure_ascii=False)), "native-tool-schema"
                 raw_content = msg.get("content")
                 if isinstance(raw_content, str) and raw_content.strip():
-                    return _extract_json_object(raw_content), "tool-fallback-content"
+                    return _private_model_output(_extract_json_object(raw_content)), "tool-fallback-content"
 
         system_prompt = (
             f"{instructions}\n\n"
@@ -506,7 +488,8 @@ class AgenticModelRouter:
             ],
             "max_tokens": max_tokens,
         }
-        with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=8.0), follow_redirects=False) as client:
+        with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=8.0), follow_redirects=False, trust_env=False) as client:
+            _require_model_disclosure()
             response = client.post(url, json=payload, headers=headers)
         response.raise_for_status()
         choice = response.json()["choices"][0]
@@ -515,7 +498,7 @@ class AgenticModelRouter:
         content = choice.get("message", {}).get("content")
         if not isinstance(content, str) or not content.strip():
             raise ValueError("Empty secondary LLM suggestion.")
-        return _extract_json_object(content), "json-prompt"
+        return _private_model_output(_extract_json_object(content)), "json-prompt"
 
     def execute(
         self,
@@ -548,6 +531,8 @@ class AgenticModelRouter:
                     "latencyMs": int((time.monotonic() - t0) * 1000),
                 })
                 return content
+            except ModelDisclosureDenied:
+                raise
             except Exception as first_exc:
                 retries += 1
                 logger.warning("[Model Router] Primary Azure call failed (%s). Retrying 1 time...", type(first_exc).__name__)
@@ -566,6 +551,8 @@ class AgenticModelRouter:
                         "latencyMs": int((time.monotonic() - t0) * 1000),
                     })
                     return content
+                except ModelDisclosureDenied:
+                    raise
                 except Exception as retry_exc:
                     failover_triggered = True
                     with self._lock:
@@ -596,9 +583,11 @@ class AgenticModelRouter:
                     "latencyMs": int((time.monotonic() - t0) * 1000),
                 })
                 return content
+            except ModelDisclosureDenied:
+                raise
             except Exception as first_exc:
                 retries += 1
-                logger.warning("[Model Router] Secondary (%s) call failed (%s). Retrying 1 time...", sec_model_name, type(first_exc).__name__)
+                logger.warning("[Model Router] Secondary call failed (%s). Retrying 1 time.", type(first_exc).__name__)
                 time.sleep(0.5)
                 try:
                     content, structured_mode = self._call_secondary(
@@ -613,8 +602,10 @@ class AgenticModelRouter:
                         "latencyMs": int((time.monotonic() - t0) * 1000),
                     })
                     return content
+                except ModelDisclosureDenied:
+                    raise
                 except Exception as retry_exc:
-                    logger.error("[Model Router] Secondary (%s) failed after retry (%s).", sec_model_name, type(retry_exc).__name__)
+                    logger.error("[Model Router] Secondary failed after retry (%s).", type(retry_exc).__name__)
                     self._record_audit("local", {
                         "provider": "local",
                         "retries": retries,
@@ -963,9 +954,11 @@ def extract_structured_lab_data(text: str, category: str, filename: str) -> list
 CLASSIFICATION_PROMPT = PromptTemplate.from_template(STAGE1_LANGCHAIN_CLASSIFICATION_TEMPLATE)
 
 
-def run_langchain_classification(sample: list[dict]) -> tuple[ReviewSuggestion, str, bool]:
+def run_langchain_classification(
+    sample: list[dict], *, local_only: bool = False,
+) -> tuple[ReviewSuggestion, str, bool]:
     """Run LangChain classification chain with approved LLM or expert local engine."""
-    provider = settings.intake_provider
+    provider = "local" if local_only else settings.intake_provider
     ai_unavailable = False
     if provider == "azure-openai":
         try:
@@ -976,7 +969,9 @@ def run_langchain_classification(sample: list[dict]) -> tuple[ReviewSuggestion, 
     # Local expert classification via LangChain RunnableLambda
     sample_text = " ".join(p.get("text", "") for p in sample)
     chain = CLASSIFICATION_PROMPT | RunnableLambda(lambda _: local_suggest(sample))
-    suggestion = chain.invoke({"text": sample_text})
+    from app.security.privacy_model import invoke_private
+
+    suggestion = invoke_private(chain, {"text": sample_text})
     return suggestion, provider, ai_unavailable
 
 
@@ -985,6 +980,8 @@ class IntakeWorkflowState(TypedDict, total=False):
     filename: str
     content: bytes
     expected_claimant: str | None
+    fixture_ocr: bool
+    local_only: bool
     # Pipeline properties
     file_type: str
     sha256_hash: str
@@ -1028,7 +1025,9 @@ def node_identify_and_hash(state: IntakeWorkflowState) -> dict:
 def node_extract_and_ocr(state: IntakeWorkflowState) -> dict:
     filename = state["filename"]
     content = state["content"]
-    pages, ocr_applied, ocr_confidence = extract_pages_with_ocr(filename, content)
+    pages, ocr_applied, ocr_confidence = extract_pages_with_ocr(
+        filename, content, fixture_ocr=bool(state.get("fixture_ocr")),
+    )
     unreadable = len(pages) - sum(bool(text) for text in pages.values())
     return {
         "pages": pages,
@@ -1068,7 +1067,8 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
             "sections": [],
         }
 
-    provider = settings.intake_provider
+    local_only = bool(state.get("local_only"))
+    provider = "local" if local_only else settings.intake_provider
     ai_unavailable = False
 
     # Classify each logical section individually
@@ -1084,7 +1084,9 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
             sec["citationPages"] = [sec["startPage"]]
         else:
             sec_sample = [{"page": p, "text": pages.get(p, "")[:1800]} for p in sec_pages if pages.get(p)]
-            suggestion, prov, ai_unavail = run_langchain_classification(sec_sample)
+            suggestion, prov, ai_unavail = run_langchain_classification(
+                sec_sample, local_only=local_only,
+            )
             if ai_unavail:
                 ai_unavailable = True
                 provider = prov
@@ -1286,13 +1288,20 @@ def build_intake_graph():
 intake_workflow_graph = build_intake_graph()
 
 
-def process_document(filename: str, content: bytes, expected_claimant: str | None = None) -> dict:
+def process_document(
+    filename: str, content: bytes, expected_claimant: str | None = None, *,
+    fixture_ocr: bool = False, local_only: bool = False,
+) -> dict:
     initial_state: IntakeWorkflowState = {
         "filename": filename,
         "content": content,
         "expected_claimant": expected_claimant,
+        "fixture_ocr": settings.app_env == "dev" and fixture_ocr,
+        "local_only": local_only,
     }
-    final_state = intake_workflow_graph.invoke(initial_state)
+    from app.security.privacy_model import invoke_private
+
+    final_state = invoke_private(intake_workflow_graph, initial_state)
 
     pages = final_state.get("pages", {})
     all_pages = [{"page": p, "text": txt[:6000]} for p, txt in sorted(pages.items()) if txt]

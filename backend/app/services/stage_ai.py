@@ -3,11 +3,14 @@ import json
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict
 
+from app.security.errors import PublicError
 from app.services.agent_prompts import (
     STAGE_AI_DOCUMENT_CHECKLIST_GUIDANCE,
     STAGE_AI_RETRY_CONCISE_SUFFIX,
     STAGE_AI_STANDARD_GUIDANCE_SUFFIX,
     STAGE_AI_SYSTEM_PROMPT_TEMPLATE,
+)
+from app.services.agent_prompts import (
     STAGE_AI_TASKS as STAGE_TASKS,
 )
 from app.services.intake_processing import DocumentProcessingError, azure_review_completion
@@ -33,7 +36,7 @@ def select_work(state: dict, stage: str, entity_id: str) -> dict:
                  if item["stage"] == stage and item["entityId"] == entity_id
                  and item["status"] not in {"completed", "cancelled"}), None)
     if not work or not state["esrsById"].get(work["esrId"]) or state["esrsById"][work["esrId"]].get("workflowClosedAt"):
-        raise HTTPException(404, "Select an open work item for this stage.")
+        raise PublicError(404, "Select an open work item for this stage.")
     return work
 
 
@@ -91,7 +94,7 @@ def stage_sources(state: dict, work: dict) -> list[dict]:
         for issue in state["intakeExceptionsById"].values():
             if issue["esrId"] == esr_id and issue["status"] != "resolved":
                 add("Intake exception", {**issue, "detail": public_processing_message(issue["detail"])}, "title", "detail", "status")
-        evidence(esr["evidenceDocumentIds"], [])
+        evidence(esr.get("evidenceDocumentIds", []), [])
         return sources
 
     add("Selected work item", work, "stage", "title", "status", "priority", "blockingReasons")

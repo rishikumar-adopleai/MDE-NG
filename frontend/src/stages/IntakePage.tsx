@@ -14,7 +14,7 @@ import { useQueueRows } from './useQueueRows';
 import { IntakeBrief } from './IntakeBrief';
 import { IntakeImport } from './IntakeImport';
 import { EvidenceBrief, buildEvidenceBrief } from './EvidenceBrief';
-import { caseStateTone, dateLabel, documentName, formatActivityLabel, formatCategory, formatStatus, formatWorkspaceCopy, practiceCaseLabel, toCaseItem } from './presentation';
+import { caseIdentity, caseStateTone, dateLabel, documentName, formatActivityLabel, formatCategory, formatStatus, formatWorkspaceCopy, practiceCaseLabel, toCaseItem } from './presentation';
 
 type IntakeFilter = 'all' | IntakeStatus;
 type QueueFilter = 'all' | 'exception' | 'review' | 'ready';
@@ -54,6 +54,14 @@ function SourceRow({ document, parent, categories, onRetry, onReclassify, busy, 
 }) {
   const isLogical = 'sectionId' in document;
   const source = isLogical ? parent : document;
+  const security = source?.security?.status;
+  const inspectionBlocked = security === 'unavailable';
+  const inspectionLabel = {
+    clean: 'Security approved',
+    synthetic: 'Test inspection',
+    'legacy-synthetic': 'Legacy test record',
+    unavailable: 'Inspection unavailable',
+  } as const;
   const result = source?.processing;
   const pending = source?.classificationStatus === 'queued' || source?.classificationStatus === 'processing';
   const indexed = !pending && document.classificationStatus === 'indexed';
@@ -76,6 +84,9 @@ function SourceRow({ document, parent, categories, onRetry, onReclassify, busy, 
       <div className="intake-document-title">
         <span className="intake-file-type">{formatRaw}</span><b>{documentName(brief.title)}</b>
         <span className="intake-source-tag">{categoryLabel}</span>
+        {security && <span className={inspectionBlocked ? 'intake-issue-pill unreadable' : 'intake-source-tag'}>
+          {inspectionLabel[security]}
+        </span>}
         {ocrApplied && (
           <span className="intake-ocr-badge" title="Optical Character Recognition performed on scanned pages">
             OCR used
@@ -111,7 +122,7 @@ function SourceRow({ document, parent, categories, onRetry, onReclassify, busy, 
         )}
       </p>
 
-      <details className="intake-excerpts">
+      {!inspectionBlocked && <details className="intake-excerpts">
         <summary><ChevronRight size={15} aria-hidden="true" /> <HeadingText>Review summary</HeadingText></summary>
         <EvidenceBrief brief={brief} sourceName={filename} administrative={source?.category === 'va-request' && source.administrativeOnly} />
         {sections && sections.length > 1 && (
@@ -175,13 +186,13 @@ function SourceRow({ document, parent, categories, onRetry, onReclassify, busy, 
             </div>
           </details>
         )}
-      </details>
+      </details>}
       {result?.retryable && onRetry && <button type="button" className="intake-text-action" disabled={busy} onClick={onRetry}><RefreshCw size={15} /> {result.aiUnavailable ? 'Retry AI summary' : 'Retry document'}</button>}
     </div>
     <div className="intake-source-actions">
       <Status
-        text={actionRequired ? 'Action Required' : indexed ? 'Indexed' : review ? 'Needs Review' : 'Processing'}
-        tone={actionRequired ? 'amber' : indexed ? 'green' : review ? 'amber' : 'blue'}
+        text={inspectionBlocked || actionRequired ? 'Action Required' : indexed ? 'Indexed' : review ? 'Needs Review' : 'Processing'}
+        tone={inspectionBlocked || actionRequired ? 'amber' : indexed ? 'green' : review ? 'amber' : 'blue'}
       />
     </div>
   </li>;
@@ -342,14 +353,14 @@ export function IntakePage(props: IntakeProps) {
           </div>
           {esrs.length ? <ul className="intake-queue-list intake-case-list" ref={queueList} aria-label="Intake cases">
             {esrs.map(esr => {
-              const veteran = state.veteransById[esr.veteranId];
+              const identity = caseIdentity(state, esr.id);
               const facts = state.intake?.viewsByEsrId[esr.id];
               const issueCount = (facts?.openExceptions ?? 0) + (facts?.escalatedExceptions ?? 0);
               const label = issueCount ? `${issueCount} ${issueCount === 1 ? 'exception' : 'exceptions'}` : facts?.queueLabel ?? formatStatus(esr.intakeStatus);
               const badge = issueCount ? label : facts?.canValidate ? 'Ready' : facts?.needsReadableEvidence ? 'Needs evidence' : label;
               return <li key={esr.id}><button type="button" className="intake-queue-row" aria-pressed={selectedId === esr.id} onClick={() => pickCase(esr.id)}>
-                <strong>{veteran?.displayName ?? esr.id}</strong>
-                <small title={practiceCaseLabel(esr) ?? esr.id}>{esr.practiceScenario?.exercise ?? practiceCaseLabel(esr) ?? esr.id}</small>
+                <strong>{identity.name}</strong>
+                <small>{identity.reference}{esr.practiceScenario?.exercise ? ` · ${esr.practiceScenario.exercise}` : ''}</small>
                 <span className="intake-queue-status" title={label}><Status text={badge} tone={issueCount || facts?.needsReadableEvidence ? 'amber' : caseStateTone(label)} /></span>
               </button></li>;
             })}
@@ -362,7 +373,7 @@ export function IntakePage(props: IntakeProps) {
       {selected && view && caseItem ? <div className="intake-case-card" key={selected.id}>
         <section className="queue-detail" aria-labelledby="intake-case-title" tabIndex={0}>
         <RecordHeader flush name={caseItem.name} initials={caseItem.initials} headingId="intake-case-title" headingRef={caseHeading}
-          metadata={practiceCaseLabel(selected) ?? <>{selected.id} <span aria-hidden="true">·</span> {caseItem.claim}</>}
+          metadata={practiceCaseLabel(selected) ?? caseItem.claim}
           summary={caseItem.exam}
           actions={<Status text={view.queueLabel} tone={view.canValidate ? 'green' : caseStateTone(view.queueLabel)} />} />
 

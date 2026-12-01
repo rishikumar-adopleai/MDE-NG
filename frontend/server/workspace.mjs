@@ -72,7 +72,7 @@ if (process.argv[2] === '--seed') {
       process.stdout.write(JSON.stringify({ stage: item.stage, detail: stageViews[item.stage](payload.state, item) }));
     } catch (error) {
       if (!(error instanceof workflow.WorkflowRuleError)) throw error;
-      process.stdout.write(JSON.stringify({ error: error.message }));
+      process.stdout.write(JSON.stringify({ error: error.message, safeForApi: error.safeForApi }));
     }
   } else {
     await applyCommand(payload);
@@ -134,9 +134,9 @@ function applyCommand({ action, args, state, actorId }) {
     process.stdout.write(JSON.stringify({ state: next, value }));
   } catch (error) {
     if (error instanceof TypeError) {
-      process.stdout.write(JSON.stringify({ error: 'Invalid arguments for this workflow action.' }));
+      process.stdout.write(JSON.stringify({ error: 'Invalid arguments for this workflow action.', safeForApi: true }));
     } else if (error instanceof workflow.WorkflowRuleError) {
-      process.stdout.write(JSON.stringify({ error: error.message }));
+      process.stdout.write(JSON.stringify({ error: error.message, safeForApi: error.safeForApi }));
     } else {
       throw error;
     }

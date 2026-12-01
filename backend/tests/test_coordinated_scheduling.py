@@ -1,95 +1,76 @@
 import unittest
-from uuid import uuid4
 
-from app.core.database import Base, SessionLocal, engine
-from app.models import Stage3Examiner, Stage3Facility, Stage3TimeSlot
-from app.services.intake_store import get_state, touch
-from app.services.scheduling import (
-    apply_scheduling_command,
-    ensure_stage3_directory_seeded,
-    find_coordinated_scheduling_matches,
-)
+from fastapi import HTTPException
+from scheduling_fixtures import scheduling_workspace
+
+from app.models import Stage3TimeSlot
+from app.services.scheduling import apply_scheduling_command, find_coordinated_scheduling_matches
 
 
 class CoordinatedSchedulingTests(unittest.TestCase):
-    def setUp(self):
-        Base.metadata.create_all(engine)
-        self.db = SessionLocal()
-        ensure_stage3_directory_seeded(self.db)
-        self.state = get_state(self.db)
-
-    def tearDown(self):
-        self.db.close()
-
     def test_coordinated_matching_and_atomic_hold(self):
-        # Locate an ESR that has examination requirements
-        all_reqs = list(self.state.get("examinationRequirementsById", {}).values())
-        self.assertTrue(len(all_reqs) > 0)
-        esr_id = all_reqs[0]["esrId"]
+        db, state, esr_id = self.enterContext(scheduling_workspace())
+        result = find_coordinated_scheduling_matches(db, state, esr_id)
+        package = result["packages"][0]
+        self.assertEqual(package["packageId"], result["bestPackageId"])
+        self.assertEqual(package["coverageType"], "full")
+        self.assertEqual(len(package["items"]), 3)
 
-        # Ensure requirements for this ESR are in 'approved' status with no existing appointment
-        for r in all_reqs:
-            if r.get("esrId") == esr_id:
-                r["status"] = "approved"
-                r.pop("appointmentId", None)
-
-        # Clear any conflicting active appointments for this ESR
-        self.state["appointmentsById"] = {
-            aid: a for aid, a in self.state.get("appointmentsById", {}).items()
-            if a.get("esrId") != esr_id
-        }
-
-        res = find_coordinated_scheduling_matches(self.db, self.state, esr_id)
-        self.assertIn("packages", res)
-        self.assertIn("bestPackageId", res)
-        self.assertTrue(len(res["packages"]) > 0)
-
-        best_pkg = res["packages"][0]
-        self.assertIn(best_pkg["coverageType"], {"full", "partial", "separate"})
-        self.assertIn("badge", best_pkg)
-        self.assertIn("contractualNotice", best_pkg)
-
-        if best_pkg["items"]:
-            # Test holding the coordinated package
-            payload = [
-                {
-                    "requirementId": it["requirementId"],
-                    "examinerId": it["examinerId"],
-                    "slot": {
-                        "slotId": it["slotId"],
-                        "startsAt": it["startsAt"],
-                        "endsAt": it["endsAt"],
-                        "facilityId": best_pkg["facilityId"],
-                        "modality": it["modality"],
-                    },
-                }
-                for it in best_pkg["items"]
-            ]
-
-            # Verify that holding the package executes cleanly
-            outcome = apply_scheduling_command(
-                self.db, self.state, "holdCoordinatedAppointments", [payload], "test-scheduler"
+        payload = [
+            {
+                "requirementId": item["requirementId"],
+                "examinerId": item["examinerId"],
+                "slot": {
+                    "slotId": item["slotId"],
+                    "startsAt": item["startsAt"],
+                    "endsAt": item["endsAt"],
+                    "facilityId": package["facilityId"],
+                    "modality": item["modality"],
+                },
+            }
+            for item in package["items"]
+        ]
+        slots = [db.get(Stage3TimeSlot, item["slotId"]) for item in package["items"]]
+        slots[-1].slot_status = "booked"
+        db.flush()
+        with self.assertRaises(HTTPException) as unavailable:
+            apply_scheduling_command(db, state, "holdCoordinatedAppointments", [payload], "tester")
+        self.assertEqual(unavailable.exception.status_code, 409)
+        self.assertEqual([slot.slot_status for slot in slots], ["available", "available", "booked"])
+        self.assertEqual(state["appointmentsById"], {})
+        self.assertTrue(
+            all(
+                req["status"] == "approved" for req in state["examinationRequirementsById"].values()
             )
-            self.assertIn("entityIds", outcome["value"])
-            self.assertEqual(len(outcome["value"]["entityIds"]), len(payload))
+        )
 
-            # Verify each slot is held
-            for it in best_pkg["items"]:
-                sl = self.db.get(Stage3TimeSlot, it["slotId"])
-                self.assertEqual(sl.slot_status, "held")
-
-            # Verify each requirement is updated
-            for it in best_pkg["items"]:
-                req = self.state["examinationRequirementsById"][it["requirementId"]]
-                self.assertEqual(req["status"], "appointment-held")
-
-            # Clean up: cancel one held appointment with reason and verify release to available
-            first_appt_id = outcome["value"]["entityIds"][0]
-            cancel_outcome = apply_scheduling_command(
-                self.db, self.state, "cancelAppointment", [first_appt_id, "Veteran requested alternate date"], "test-scheduler"
+        slots[-1].slot_status = "available"
+        db.flush()
+        outcome = apply_scheduling_command(
+            db,
+            state,
+            "holdCoordinatedAppointments",
+            [payload],
+            "tester",
+        )
+        appointments = outcome["value"]["entityIds"]
+        self.assertEqual(len(appointments), 3)
+        self.assertEqual([slot.slot_status for slot in slots], ["held"] * 3)
+        self.assertTrue(
+            all(
+                req["status"] == "appointment-held"
+                for req in state["examinationRequirementsById"].values()
             )
-            released_slot = self.db.get(Stage3TimeSlot, best_pkg["items"][0]["slotId"])
-            self.assertEqual(released_slot.slot_status, "available")
+        )
+
+        apply_scheduling_command(
+            db,
+            state,
+            "cancelAppointment",
+            [appointments[0], "Requested alternate date"],
+            "tester",
+        )
+        self.assertEqual([slot.slot_status for slot in slots], ["available", "held", "held"])
 
 
 if __name__ == "__main__":

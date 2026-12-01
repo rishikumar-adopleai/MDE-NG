@@ -30,7 +30,7 @@ function PackageReview({ group, esrId, scenario, attested, locked, setLocked, on
     event.preventDefault();
     if (locked || !attested || created || group.problem || inspection?.isDuplicate) return;
     setLocked(true); setError('');
-    setPending(esrId ? 'Attaching documents…' : inspection ? 'Creating request…' : 'Reading request and checking for duplicates…');
+    setPending(esrId ? 'Inspecting and attaching documents…' : inspection ? 'Inspecting files and creating request…' : 'Checking file security and looking for duplicates…');
     try {
       const body = new FormData();
       group.files.forEach((file, index) => body.append(index ? 'files' : 'file', file, file.name));
@@ -101,7 +101,6 @@ export function IntakeImport({ esrId, onReceived, onCancel }: Props) {
   const [scenario, setScenario] = useState('');
   const chooser = useRef<HTMLInputElement>(null);
   const directoryChooser = useRef<HTMLInputElement>(null);
-  const pickParent = useRef(false);
   const useDirectoryInput = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { heading.current?.focus(); }, []);
@@ -117,17 +116,15 @@ export function IntakeImport({ esrId, onReceived, onCancel }: Props) {
     setGroups(next); setBatch(undefined); setScenario(sample); setError(''); setAttested(false); setSelection(value => value + 1);
   }
 
-  async function openFolder(folder: IntakeFolder, layout: 'parent' | 'single' | 'drop') {
-    if (layout !== 'single') {
+  async function openFolder(folder: IntakeFolder, layout: 'single' | 'drop') {
+    if (layout === 'drop') {
       const parent = await listClaimantFolders(folder);
       if (parent.folders.length) { setBatch(parent); setChecked([]); setError(''); return; }
-      if (layout === 'parent') throw new Error('No claimant subfolders found. If this is one claimant, use Choose One Claimant Folder.');
     }
     select([await readClaimantFolder(folder)]);
   }
 
-  async function chooseFolder(parent: boolean) {
-    pickParent.current = parent;
+  async function chooseFolder() {
     const picker = (window as Window & {showDirectoryPicker?: (options: {mode: 'read'}) => Promise<PickerDirectory>}).showDirectoryPicker;
     if (!picker || useDirectoryInput.current) {
       if (directoryChooser.current && 'webkitdirectory' in directoryChooser.current) directoryChooser.current.click();
@@ -137,7 +134,7 @@ export function IntakeImport({ esrId, onReceived, onCancel }: Props) {
     setBusy(true);
     try {
       const directory = await picker.call(window, {mode: 'read'});
-      await openFolder(fromDirectoryHandle(directory), parent ? 'parent' : 'single');
+      await openFolder(fromDirectoryHandle(directory), 'single');
     } catch (cause) {
       if (cause instanceof DOMException && cause.name === 'AbortError') return;
       if (cause instanceof DOMException && cause.name === 'SecurityError') {
@@ -178,11 +175,11 @@ export function IntakeImport({ esrId, onReceived, onCancel }: Props) {
     <div className="intake-package-selection">
       <div className={`intake-dropzone${dragging ? ' dragging' : ''}`} onDrop={handleDrop} onDragOver={event => { event.preventDefault(); if (!busy) setDragging(true); }} onDragLeave={() => setDragging(false)}>
         <Upload size={24} aria-hidden="true" /><h3>{esrId ? 'Add Claimant Documents' : 'Choose Claimant Folders'}</h3>
-        <p>{esrId ? 'Choose one claimant’s folder, documents or ZIP for this case.' : 'For several claimants, choose their parent folder, then tick the cases you want. You can also drag selected claimant folders here together.'}</p>
+        <p>{esrId ? 'Choose one claimant’s folder, documents or ZIP for this case.' : 'Choose one claimant folder, select files or ZIPs, or drag claimant folders here.'}</p>
         <input ref={directoryChooser} type="file" hidden {...{webkitdirectory: ''}} disabled={busy} onChange={async event => {
           const files = Array.from(event.target.files ?? []); event.target.value = ''; if (!files.length) return;
           setBusy(true);
-          try { await openFolder(fromDirectoryInput(files), pickParent.current ? 'parent' : 'single'); }
+          try { await openFolder(fromDirectoryInput(files), 'single'); }
           catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not read this folder.'); }
           finally { setBusy(false); }
         }} />
@@ -191,8 +188,7 @@ export function IntakeImport({ esrId, onReceived, onCancel }: Props) {
           try { select(selectedPackages(files)); } catch (cause) { setError((cause as Error).message); }
         }} />
         <div className="intake-picker-actions">
-          {!esrId && <button type="button" className="intake-primary" disabled={busy} onClick={() => void chooseFolder(true)}>Choose Parent Folder</button>}
-          <button type="button" className="intake-secondary" disabled={busy} onClick={() => void chooseFolder(false)}>Choose One Claimant Folder</button>
+          <button type="button" className="intake-primary" disabled={busy} onClick={() => void chooseFolder()}>Choose One Claimant Folder</button>
           <button type="button" className="intake-secondary" disabled={busy} onClick={() => chooser.current?.click()}>Choose Files or ZIPs</button>
         </div>
       </div>

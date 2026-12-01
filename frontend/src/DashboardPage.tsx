@@ -1,9 +1,10 @@
 import { ArrowRight, CalendarDays, CircleAlert, Clock3, ClipboardList, Layers3 } from 'lucide-react';
 import { useState, type MouseEvent } from 'react';
 import type { StageKey, WorkspaceState } from './domain/model';
-import { dateLabel, formatActivityLabel, formatWorkspaceCopy } from './stages/presentation';
+import { caseIdentity, dateLabel, formatActivityLabel, formatWorkspaceCopy } from './stages/presentation';
 import { navItems } from './stages/model';
 import { StageHeading } from './stages/StageHeading';
+import { OperationalReportExport } from './OperationalReportExport';
 import { workspaceHref } from './workspaceRoutes';
 
 const stageColors: Record<StageKey, string> = {
@@ -87,7 +88,7 @@ export function DashboardPage({ state, onOpen }: { state: WorkspaceState; onOpen
   const getItemStage = (id: string): StageKey => state.workItemsById[id]?.stage ?? 'Intake';
 
   return <div className="dashboard-page">
-    <StageHeading stage="Dashboard" />
+    <StageHeading stage="Dashboard"><OperationalReportExport /></StageHeading>
 
     <section className="dashboard-metrics" aria-label="Workspace summary">
       <article><span className="dashboard-metric-icon"><Layers3 size={18} /></span><small>Active ESRs</small><b>{stageByEsr.size}</b><span>Requests with open work</span></article>
@@ -100,7 +101,8 @@ export function DashboardPage({ state, onOpen }: { state: WorkspaceState; onOpen
       <section className="dashboard-panel" aria-labelledby="dashboard-workload">
         <div className="dashboard-panel-heading"><div><span className="dashboard-panel-icon"><ClipboardList size={17} /></span><div><h2 id="dashboard-workload">Workload by stage</h2><p>Open work items · select a stage to view its queue</p></div></div></div>
         <div className="dashboard-workload-body">
-          <div className="dashboard-donut" aria-hidden="true" style={{ background: donutBackground }}>
+          <div className="dashboard-donut" aria-hidden="true">
+            {donutBackground && <div className="dashboard-donut-fill" style={{ background: donutBackground }} />}
             <span><b>{openWork.length}</b>Open items</span>
           </div>
           <ul className="dashboard-chart-legend">
@@ -136,7 +138,7 @@ export function DashboardPage({ state, onOpen }: { state: WorkspaceState; onOpen
             {activeDeadline.requests.length === 0 ? <p>No requests in this range.</p> :
               <div className="dashboard-simple-list">{[...activeDeadline.requests].sort((a, b) => a.due - b.due || a.esrId.localeCompare(b.esrId)).map(({ esrId, stage, dueAt }) =>
                 <a key={esrId} href={workspaceHref(stage, esrId)} onClick={event => go(event, stage, esrId)}>
-                  <span><b>{esrId}</b><small>{stage}</small></span>
+                  <span><b>{caseIdentity(state, esrId).name}</b><small>{caseIdentity(state, esrId).reference} · {stage}</small></span>
                   {dueAt ? <time dateTime={dueAt}>{dateLabel(dueAt)}</time> : <small>No due date</small>}
                 </a>)}</div>}
           </>}
@@ -148,11 +150,12 @@ export function DashboardPage({ state, onOpen }: { state: WorkspaceState; onOpen
         <div className="dashboard-panel-heading"><div><span className="dashboard-panel-icon"><CircleAlert size={17} /></span><div><h2 id="dashboard-attention-title">Needs attention</h2><p>Blocked, urgent, overdue, or due soon</p></div></div><span className="dashboard-count">{attention.length}</span></div>
         {attention.length ? <div className="dashboard-attention-list dashboard-list-scroll" role="group" aria-labelledby="dashboard-attention-title" tabIndex={0}>{attention.map(({ item, blocked, overdue, urgent }) => {
           const esr = state.esrsById[item.esrId];
+          const identity = caseIdentity(state, item.esrId);
           const stage = item.stage;
           const reason = blocked ? item.blockingReasons[0] || 'Waiting for a required review' : overdue ? 'Past the recorded due date' : urgent ? 'Urgent priority' : 'Due within 7 days';
           return <a className="dashboard-attention-row" key={item.id} href={workspaceHref(stage, item.esrId)} onClick={event => go(event, stage, item.esrId)}>
             <span className={`dashboard-priority-dot ${blocked || overdue ? 'is-alert' : urgent ? 'is-urgent' : ''}`} />
-            <span className="dashboard-attention-copy"><b>{formatWorkspaceCopy(item.title)}</b><span>{item.esrId} · {stage}</span><small>{formatWorkspaceCopy(reason)}</small></span>
+            <span className="dashboard-attention-copy"><b>{identity.name}</b><span>{identity.reference} · {stage}</span><small>{formatWorkspaceCopy(item.title)} · {formatWorkspaceCopy(reason)}</small></span>
             <span className="dashboard-due">{esr ? dateLabel(esr.dueAt).split(' · ')[0] : 'Due date unavailable'}<ArrowRight size={16} /></span>
           </a>;
         })}</div> : <div className="dashboard-empty">No open work currently matches these attention rules.</div>}
@@ -161,10 +164,10 @@ export function DashboardPage({ state, onOpen }: { state: WorkspaceState; onOpen
       <section className="dashboard-panel dashboard-list-panel" aria-labelledby="dashboard-appointments-title">
         <div className="dashboard-panel-heading"><div><span className="dashboard-panel-icon"><CalendarDays size={17} /></span><div><h2 id="dashboard-appointments-title">Upcoming appointments</h2><p>Next seven days</p></div></div><span className="dashboard-count">{upcoming.length}</span></div>
         {upcoming.length ? <div className="dashboard-simple-list dashboard-list-scroll" role="group" aria-labelledby="dashboard-appointments-title" tabIndex={0}>{upcoming.map(item => {
-          const veteran = state.veteransById[state.esrsById[item.esrId]?.veteranId ?? ''];
+          const identity = caseIdentity(state, item.esrId);
           const examiner = state.examinersById[item.examinerId];
           return <a href={workspaceHref('Scheduling', item.esrId)} key={item.id} onClick={event => go(event, 'Scheduling', item.esrId)}>
-            <span><b>{veteran?.displayName ?? item.esrId}</b><small>{examiner?.displayName ?? 'Examiner unassigned'} · {item.status === 'held' ? 'Held slot' : item.status === 'confirmed-locally' ? 'Locally confirmed' : 'Reschedule requested'}</small></span>
+            <span><b>{identity.name}</b><small>{identity.reference} · {examiner?.displayName ?? 'Examiner unassigned'} · {item.status === 'held' ? 'Held slot' : item.status === 'confirmed-locally' ? 'Locally confirmed' : 'Reschedule requested'}</small></span>
             <time dateTime={item.startsAt}>{dateLabel(item.startsAt)}</time>
           </a>;
         })}</div> : <div className="dashboard-empty">No appointments in the next seven days.</div>}

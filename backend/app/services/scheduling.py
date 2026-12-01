@@ -21,6 +21,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.models import AuditEvent, Stage3Examiner, Stage3Facility, Stage3TimeSlot
+from app.security.errors import PublicError
 from app.services.intake_store import record, timestamp, touch
 
 logger = logging.getLogger(__name__)
@@ -618,7 +619,7 @@ def find_scheduling_matches(
         if rid in state.get("examinationRequirementsById", {})
     ]
     if not requirements or any(r.get("status") == "superseded-by-evidence-revision" for r in requirements):
-        raise HTTPException(409, "Examination requirement is missing or superseded by revised Stage 2 evidence.")
+        raise PublicError(409, "Examination requirement is missing or superseded by revised Stage 2 evidence.")
 
     esr = state["esrsById"].get(requirements[0]["esrId"], {})
     veteran = state.get("veteransById", {}).get(esr.get("veteranId"), {})
@@ -881,7 +882,7 @@ def find_coordinated_scheduling_matches(
     ensure_stage3_directory_seeded(db)
     esr = state.get("esrsById", {}).get(esr_id)
     if not esr:
-        raise HTTPException(404, "ESR not found.")
+        raise PublicError(404, "ESR not found.")
     veteran = state.get("veteransById", {}).get(esr.get("veteranId"), {})
     loc = resolve_veteran_location(veteran, esr)
     travel_limit = _resolve_travel_limit(esr, veteran)
@@ -1193,6 +1194,7 @@ def with_scheduling_view(state: dict) -> dict:
     """Build case-grouped Stage 3 Scheduling view without inflating WorkspaceSnapshot."""
     cases_by_esr: dict[str, dict[str, Any]] = {}
     queue_order: list[str] = []
+    stage_entry_at_by_esr: dict[str, str] = {}
 
     for work in state.get("workItemsById", {}).values():
         if work.get("stage") != "Scheduling" or work.get("status") == "cancelled":
@@ -1204,6 +1206,10 @@ def with_scheduling_view(state: dict) -> dict:
         if not esr or esr.get("workflowClosedAt"):
             continue
         esr_id = esr["id"]
+        work_created_at = str(work.get("createdAt") or "")
+        current_entry_at = stage_entry_at_by_esr.get(esr_id, "")
+        if esr_id not in stage_entry_at_by_esr or (work_created_at and work_created_at < current_entry_at):
+            stage_entry_at_by_esr[esr_id] = work_created_at
         if esr_id not in cases_by_esr:
             queue_order.append(esr_id)
             vet = state.get("veteransById", {}).get(esr.get("veteranId"), {})
@@ -1248,6 +1254,11 @@ def with_scheduling_view(state: dict) -> dict:
         else:
             entry["pendingCount"] += 1
 
+    queue_order.sort(
+        key=lambda esr_id: (stage_entry_at_by_esr.get(esr_id, ""), esr_id),
+        reverse=True,
+    )
+
     for entry in cases_by_esr.values():
         unscheduled = [r for r in entry["requirements"] if not r.get("appointment")]
         entry["compatibleGroups"] = compute_compatible_groups(unscheduled)
@@ -1269,7 +1280,7 @@ def _ensure_requirements_unbooked(state: dict, requirement_ids: list, confirming
     """A requirement can have one live booking. Older appointments link through an examination."""
     requested = set(requirement_ids)
     if len(requested) != len(requirement_ids):
-        raise HTTPException(409, "The same requirement appears more than once in this booking.")
+        raise PublicError(409, "The same requirement appears more than once in this booking.")
     linked_appointments = {
         req.get("appointmentId") for rid in requested
         if (req := state.get("examinationRequirementsById", {}).get(rid))
@@ -1288,7 +1299,7 @@ def _ensure_requirements_unbooked(state: dict, requirement_ids: list, confirming
         if (appointment["id"] in linked_appointments
                 or appointment.get("examinationId") in linked_exams
                 or requested.intersection(appointment.get("requirementIds") or [])):
-            raise HTTPException(409, "This requirement already has an appointment. Review the existing booking before scheduling another.")
+            raise PublicError(409, "This requirement already has an appointment. Review the existing booking before scheduling another.")
 
 
 def apply_scheduling_command(db: Session, state: dict, action: str, args: list, actor: str) -> dict:
@@ -1299,22 +1310,22 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
 
     if action == "holdAppointment":
         if len(args) < 3 or not isinstance(args[1], str) or not isinstance(args[2], dict):
-            raise HTTPException(422, "Select a requirement, valid examiner, and available slot.")
+            raise PublicError(422, "Select a requirement, valid examiner, and available slot.")
         req_ids = args[0] if isinstance(args[0], list) else [args[0]]
         examiner_id = args[1]
         slot_payload = args[2]
         reqs = [state["examinationRequirementsById"].get(rid) for rid in req_ids]
         if not reqs or any(r is None for r in reqs):
-            raise HTTPException(404, "Approved examination requirement not found.")
+            raise PublicError(404, "Approved examination requirement not found.")
         if any(r.get("status") in {"superseded-by-evidence-revision", "cancelled"} for r in reqs):
-            raise HTTPException(409, "Stage 2 requirement was superseded by revised evidence; re-triage required.")
+            raise PublicError(409, "Stage 2 requirement was superseded by revised evidence; re-triage required.")
 
         _ensure_requirements_unbooked(state, req_ids)
         esr = state["esrsById"][reqs[0]["esrId"]]
         veteran = state.get("veteransById", {}).get(esr.get("veteranId"), {})
         exm = db.get(Stage3Examiner, examiner_id)
         if not exm or exm.status != "active" or (exm.data_json or {}).get("duplicateConflict"):
-            raise HTTPException(422, "Selected examiner is not active or has an unresolved duplicate conflict.")
+            raise PublicError(422, "Selected examiner is not active or has an unresolved duplicate conflict.")
 
         fac_id = str(slot_payload.get("facilityId") or exm.primary_facility_id or "")
         fac = db.get(Stage3Facility, fac_id) if fac_id else None
@@ -1352,7 +1363,7 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
         for a in active_appts:
             if not (ends_at <= a["startsAt"] or starts_at >= a["endsAt"]):
                 if a.get("examinerId") == examiner_id or a.get("veteranId") == veteran.get("id"):
-                    raise HTTPException(409, "Appointment overlaps an existing held or confirmed booking.")
+                    raise PublicError(409, "Appointment overlaps an existing held or confirmed booking.")
 
         # Atomic conditional DB slot reservation (prevents concurrent double booking)
         slot_id = slot_payload.get("slotId")
@@ -1363,7 +1374,7 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
                 .values(slot_status="held")
             )
             if changed.rowcount != 1:
-                raise HTTPException(409, "That time slot is no longer available.")
+                raise PublicError(409, "That time slot is no longer available.")
 
         appt_id = f"appt-{uuid4().hex[:12]}"
         appt = {
@@ -1400,7 +1411,7 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
 
     elif action == "holdCoordinatedAppointments":
         if len(args) < 1 or not isinstance(args[0], list) or not args[0]:
-            raise HTTPException(422, "Provide a list of appointment items to hold.")
+            raise PublicError(422, "Provide a list of appointment items to hold.")
         items_payload = args[0]
         _ensure_requirements_unbooked(state, [item["requirementId"] for item in items_payload
                                              if isinstance(item, dict) and isinstance(item.get("requirementId"), str)])
@@ -1532,12 +1543,12 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
             note = str(args[3] if len(args) > 3 else "").strip()
         appt = state.get("appointmentsById", {}).get(appt_id)
         if not appt:
-            raise HTTPException(404, "Appointment not found.")
+            raise PublicError(404, "Appointment not found.")
         if appt.get("status") != "held":
-            raise HTTPException(422, "Outreach can only be logged while the appointment slot is held.")
+            raise PublicError(422, "Outreach can only be logged while the appointment slot is held.")
         outreach_log = appt.setdefault("outreachLog", [])
         if any(entry.get("outcome") == "answered" for entry in outreach_log):
-            raise HTTPException(422, "Veteran has already confirmed this appointment.")
+            raise PublicError(422, "Veteran has already confirmed this appointment.")
         max_attempts = DEFAULT_RANKING_CONFIG.get("maxOutreachAttempts", 2)
         if len(outreach_log) >= max_attempts:
             raise HTTPException(
@@ -1554,18 +1565,18 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
         appt_id = args[0] if args else ""
         appt = state.get("appointmentsById", {}).get(appt_id)
         if not appt:
-            raise HTTPException(404, "Appointment not found.")
+            raise PublicError(404, "Appointment not found.")
         touch(appt, now, localLogistics=args[1] if len(args) > 1 else {})
         event = "scheduling-logistics-recorded"
         esr_id = appt["esrId"]
 
     elif action == "verifyVeteranLocation":
         if len(args) < 2 or not isinstance(args[1], dict):
-            raise HTTPException(422, "Provide Veteran city/state/ZIP or coordinates to verify scheduling location.")
+            raise PublicError(422, "Provide Veteran city/state/ZIP or coordinates to verify scheduling location.")
         esr_id = str(args[0])
         esr = state.get("esrsById", {}).get(esr_id)
         if not esr:
-            raise HTTPException(404, "ESR not found.")
+            raise PublicError(404, "ESR not found.")
         veteran = state.get("veteransById", {}).get(esr.get("veteranId"), {})
         loc_patch = args[1]
         changes: dict[str, Any] = {}
@@ -1576,7 +1587,7 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
             if isinstance(loc_patch.get(k), (int, float)):
                 changes[k] = float(loc_patch[k])
         if not changes:
-            raise HTTPException(422, "Enter a valid city/state, 5-digit ZIP code, or coordinates.")
+            raise PublicError(422, "Enter a valid city/state, 5-digit ZIP code, or coordinates.")
         # Enrich Veteran scheduling profile without modifying original Intake/evidence documents
         touch(
             veteran,
@@ -1590,27 +1601,27 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
         appt_id = args[0] if args else ""
         appt = state.get("appointmentsById", {}).get(appt_id)
         if not appt or appt.get("status") != "held":
-            raise HTTPException(422, "Only a held appointment can be confirmed.")
+            raise PublicError(422, "Only a held appointment can be confirmed.")
         _ensure_requirements_unbooked(state, appt.get("requirementIds") or [], confirming_id=appt_id)
         if not any(entry.get("outcome") == "answered" for entry in (appt.get("outreachLog") or [])):
-            raise HTTPException(422, "Log a 'Veteran confirmed' outreach attempt before confirming this appointment.")
+            raise PublicError(422, "Log a 'Veteran confirmed' outreach attempt before confirming this appointment.")
         # Revalidate Stage 2 requirements, examiner license/certs, facility, and travel/location before confirmation
         esr_id = appt["esrId"]
         esr = state["esrsById"][esr_id]
         veteran = state.get("veteransById", {}).get(esr.get("veteranId"), {})
         reqs = [state["examinationRequirementsById"].get(rid) for rid in appt.get("requirementIds", [])]
         if not reqs or any(not r or r.get("status") in {"superseded-by-evidence-revision", "cancelled"} for r in reqs):
-            raise HTTPException(409, "Stage 2 requirement changed or was superseded; re-triage required before confirmation.")
+            raise PublicError(409, "Stage 2 requirement changed or was superseded; re-triage required before confirmation.")
         exm = db.get(Stage3Examiner, appt["examinerId"])
         fac = db.get(Stage3Facility, appt.get("facilityId", "")) if appt.get("facilityId") else None
         if not exm or exm.status != "active":
-            raise HTTPException(422, "Examiner is no longer active.")
+            raise PublicError(422, "Examiner is no longer active.")
         if fac and fac.status != "active":
-            raise HTTPException(422, "Facility is no longer active.")
+            raise PublicError(422, "Facility is no longer active.")
         if appt.get("modality") == "in-person" and fac:
             loc = resolve_veteran_location(veteran, esr)
             if loc["precision"] == "unknown":
-                raise HTTPException(
+                raise PublicError(
                     422,
                     "Verify Veteran location (ZIP code or coordinates) before confirming an in-person travel appointment.",
                 )
@@ -1640,7 +1651,7 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
                 .values(slot_status="booked")
             )
             if changed.rowcount != 1:
-                raise HTTPException(409, "Held slot could not be locked atomically for confirmation.")
+                raise PublicError(409, "Held slot could not be locked atomically for confirmation.")
 
         appt_history = list(appt.get("history") or [])
         appt_history.append({"status": "confirmed-locally", "at": now, "actorId": actor, "note": "Appointment confirmed."})
@@ -1684,10 +1695,10 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
         appt_id = args[0] if args else ""
         appt = state.get("appointmentsById", {}).get(appt_id)
         if not appt:
-            raise HTTPException(404, "Appointment not found.")
+            raise PublicError(404, "Appointment not found.")
         reason = str(args[1] if len(args) > 1 else "").strip()
         if not reason:
-            raise HTTPException(422, "Provide a cancellation or reschedule reason.")
+            raise PublicError(422, "Provide a cancellation or reschedule reason.")
         if appt.get("slotId"):
             db.execute(
                 update(Stage3TimeSlot)
@@ -1748,7 +1759,7 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
             if dbq:
                 exam = state.get("examinationsById", {}).get(dbq.get("examinationId", ""))
         if not exam:
-            raise HTTPException(404, "Clinical examination record not found.")
+            raise PublicError(404, "Clinical examination record not found.")
 
         esr_id = exam["esrId"]
         appt_id = exam.get("appointmentId") or next(iter(exam.get("appointmentIds") or []), "")

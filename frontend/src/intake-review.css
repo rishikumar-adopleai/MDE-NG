@@ -713,6 +713,45 @@
   color: #1f3730;
 }
 
+.triage-summary-points {
+  display: grid;
+  gap: 12px;
+}
+
+.triage-summary-priority {
+  padding: 12px 14px;
+  border-left: 3px solid #187565;
+  border-radius: 8px;
+  background: #eaf5f0;
+}
+
+.triage-summary-priority > span {
+  display: block;
+  margin-bottom: 4px;
+  color: #126453;
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.triage-summary-points ul {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding-left: 24px;
+  list-style-type: disc;
+}
+
+.triage-summary-points li {
+  padding-left: 3px;
+}
+
+.triage-summary-points li::marker {
+  color: #187565;
+  font-weight: 700;
+}
+
 .triage-disclaimer {
   color: #566b63;
   font-size: 12px;
@@ -1098,6 +1137,17 @@
   font-size: 11.5px;
   color: var(--muted);
   line-height: 1.35;
+}
+
+.triage-approval-lock {
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  border: 1px solid #d9c58a;
+  border-radius: 8px;
+  background: #fff9e8;
+  color: #70551a;
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 .triage-unverified-badge {
@@ -1680,6 +1730,15 @@
   border-bottom: 1px solid #dbe7e1;
 }
 
+.triage-drawer-header > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.triage-drawer-header > button {
+  flex: 0 0 auto;
+}
+
 .triage-drawer-header h3 {
   margin: 4px 0 2px;
   font-size: 18px;
@@ -1739,6 +1798,16 @@
   background: #eef6f2;
   color: #164e3e;
   font-size: 12.5px;
+}
+
+.triage-drawer-page-banner strong {
+  flex: 0 0 auto;
+}
+
+.triage-drawer-page-banner span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: right;
 }
 
 .triage-drawer-text {
