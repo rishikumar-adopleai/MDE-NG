@@ -408,6 +408,9 @@ class RequestSecurityMiddleware:
             "severity": "error" if status >= 500 else "warning",
             "reason": reason,
         }
+        if state.get("workflow_operation"):
+            record["operation"] = state["workflow_operation"]
+            record["role"] = state["workflow_role"]
         if state.get("security_actor"):
             record["actor_id"] = state["security_actor"]
         logger.log(logging.ERROR if status >= 500 else logging.WARNING, "%s", json.dumps(record))

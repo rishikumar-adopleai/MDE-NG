@@ -20,6 +20,8 @@ export function DocumentReviewAssistant({ esrId }: { esrId: string }) {
   const item = state?.aiInsightsById[`document-review-${esrId}`];
   const review = item?.documentReview;
   const checklist = review?.format === 'checklist';
+  const canReview = runtime?.intakeDocumentReviewEnabled ?? runtime?.aiEnabled;
+  const localOnly = item?.provenance === 'deterministic-rules' || (!review && canReview && !runtime?.aiEnabled);
   const selectedSource = review?.sources.find(source => source.id === sourceId);
 
   useEffect(() => () => request.current?.abort(), []);
@@ -48,7 +50,7 @@ export function DocumentReviewAssistant({ esrId }: { esrId: string }) {
     <section className="ai-block intake-document-review" aria-label="Document review assistant">
       <div className="ai-block-head">
         <span><Bot size={18} aria-hidden="true" /></span>
-        <div><b><HeadingText>Document Review Assistant</HeadingText></b><small>Staff review</small></div>
+        <div><b><HeadingText>Document Review Assistant</HeadingText></b><small>{localOnly ? 'Local document checks' : 'Staff review'}</small></div>
         {review && <Status text="Suggestion" tone="violet" />}
       </div>
       {review && <ul>{[review.overview, ...review.review_points].map((point, index) => <li key={index}>
@@ -76,11 +78,11 @@ export function DocumentReviewAssistant({ esrId }: { esrId: string }) {
           </>}
         </div>
       </details>}
-      {runtime?.aiEnabled ? <button type="button" className="intake-secondary intake-review-generate"
+      {canReview ? <button type="button" className="intake-secondary intake-review-generate"
         disabled={Boolean(pending)} onClick={() => void submit()}>
         <RefreshCw size={15} aria-hidden="true" />
         {pending === 'review' ? 'Reviewing documents…' : checklist ? 'Run review again' : review ? 'Run three-point review' : 'Review documents'}
-      </button> : <p>AI review is unavailable in this workspace.</p>}
+      </button> : <p>Document review is unavailable in this workspace.</p>}
       {error && <p className="stage-ai-error" role="alert">{error}</p>}
       {item && review && <div className="human-controls">
         <button type="button" disabled={Boolean(pending)} className={item.decision === 'accepted-for-human-review' ? 'selected' : ''}

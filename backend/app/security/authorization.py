@@ -239,6 +239,16 @@ def project_workspace(db: Session, user: CurrentUser, state: dict[str, Any],
             "id": veteran_id,
             **{field: record[field] for field in ("displayName", "initials") if isinstance(record.get(field), str)},
         })
+    if projected.get("aiInsightsById"):
+        from app.security.documents.access import evidence_context_version
+
+        projected["aiInsightsById"] = {
+            insight_id: insight for insight_id, insight in projected["aiInsightsById"].items()
+            if not insight.get("documentReview") or (
+                "document:read" in user.permissions and insight.get("esrId") in allowed
+                and insight.get("evidenceVersion") == evidence_context_version(state, insight["esrId"])
+            )
+        }
     if projected.get("evidenceDocumentsById"):
         from app.security.documents.storage import restrict_evidence_projection
 
@@ -401,7 +411,8 @@ def require_clinical_assignment(
                     exam_id = target.get("examId")
                 exam = (state.get("examinationsById") or {}).get(exam_id or "")
             break
-    if not isinstance(exam, Mapping) or exam.get("examinerId") != binding.examiner_id:
+    if (not isinstance(exam, Mapping) or exam.get("examinerId") != binding.examiner_id
+            or target.get("esrId") != exam.get("esrId")):
         raise PublicError(404, "Examination not found.")
     esr_id = str(exam.get("esrId") or "")
     require_case_access(db, user, esr_id, state)

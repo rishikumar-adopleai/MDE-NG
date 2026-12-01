@@ -346,6 +346,7 @@ export interface DBQ extends VersionedEntity {
   localReviewState: 'not-ready' | 'ready-for-review' | 'review-recorded';
   reviewerId?: EntityId;
   reviewedAt?: string;
+  reworkSourceVersionId?: EntityId;
   signedVersionId?: EntityId;
   localAttestation?: { versionId: EntityId; staffActorId: EntityId; examinerId: EntityId; examinerName: string; credentials: string[]; specialty: string[]; at: string };
   uploadedDbqDocument?: UploadedDbqDocument;
@@ -783,6 +784,7 @@ export interface DeliveryEvent extends VersionedEntity {
 
 export type AIReviewPoint = { text: string; source_ids: string[] };
 export type AIStageReview = {
+  mode?: "model-advisory" | "deterministic-only";
   overview: AIReviewPoint;
   review_points: AIReviewPoint[];
   sources: { id: string; label: string; excerpt: string }[];

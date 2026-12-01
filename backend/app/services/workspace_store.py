@@ -14,6 +14,7 @@ from app.core.config import BACKEND_ROOT, settings
 from app.models import WorkspaceSnapshot
 from app.security.errors import PublicError
 from app.security.request_context import request_id
+from app.security.workflow.process import run_local_engine
 from app.services.node_runtime import resolve_node_binary
 
 WORKSPACE_ID = "mde-ng-demo-workspace" if settings.app_env == "dev" else "mde-ng-production-workspace"
@@ -49,17 +50,13 @@ def run_engine(payload: dict | None = None, *, bootstrap: bool = False) -> dict:
     clean_env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP")
                  if key in os.environ}
     try:
-        result = subprocess.run(
-            command, input=json.dumps(payload), capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
-            timeout=30, check=True, env=clean_env,
-        )
-        if not result.stdout:
+        output = run_local_engine(command, json.dumps(payload, allow_nan=False).encode(), clean_env)
+        if not output:
             logger.error("Workspace engine returned empty stdout. request_id=%s", request_id.get())
             raise PublicError(503, "The local workflow engine returned an empty response.")
-        return json.loads(result.stdout)
+        return json.loads(output)
     except subprocess.CalledProcessError as exc:
-        stderr = exc.stderr or ""
+        stderr = (exc.stderr or b"").decode("utf-8", errors="replace")
         if ("bad option: --disable-warning" in stderr or "ERR_UNKNOWN_FILE_EXTENSION" in stderr
                 or "ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING" in stderr):
             logger.error("Workspace engine requires Node.js 24. request_id=%s", request_id.get())

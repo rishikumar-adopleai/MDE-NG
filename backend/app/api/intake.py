@@ -29,7 +29,8 @@ from app.security.authorization import (
     require_case_access,
     revalidate_staff_access,
 )
-from app.security.documents.access import model_evidence_scope, verify_staff_evidence
+from app.security.ai.runtime import external_provider_configured, require_publication
+from app.security.documents.access import evidence_context_version, model_evidence_scope, verify_staff_evidence
 from app.security.documents.budget import document_budget, remaining_seconds
 from app.security.documents.policy import POLICY_VERSION
 from app.security.documents.binary import inspect_binary
@@ -44,10 +45,11 @@ from app.security.documents.storage import (
 from app.security.documents.uploads import intake_uploads
 from app.security.errors import PublicError, SecurityRejection
 from app.security.privacy import PrivateJSONResponse, redact_text
+from app.security.privacy_model import model_case_allowed
 from app.services.intake_store import TASK_NAME, add_case, queue_document, record, save_state, timestamp, touch
 from app.services.intake_view import with_intake_views
 from app.services.scheduling import normalize_state_code
-from app.services.stage_ai import generate_stage_review, select_work, stage_sources
+from app.services.stage_ai import generate_stage_review, local_intake_review, select_work, stage_sources
 from app.services.triage import with_triage_view
 from app.services.workspace_store import get_state, save_next_state
 
@@ -118,31 +120,54 @@ def _save_intake_snapshot(db: Session, state: dict, now: str) -> None:
 @router.post("/esrs/{esr_id}/document-review")
 def review_documents(esr_id: str, _user: CurrentUser = Depends(intake_actor),
                      db: Session = Depends(get_db)) -> dict:
-    state = get_state(db)
+    state = get_state(db, initialize=False)
     if not has_permission(_user, "document:review"):
         raise PublicError(403, "Document review is not permitted for this account.")
     intake_case(db, _user, esr_id, state)
     if not has_permission(_user, "ai:review"):
         raise PublicError(403, "AI review is not permitted for this account.")
-    if settings.intake_provider != "azure-openai":
-        raise PublicError(503, "AI review is not enabled for this workspace.")
-    verify_staff_evidence(db, _user, state, esr_id, disclosure=True)
-    scoped = project_workspace(db, _user, state, only_esr=esr_id)
-    sources = stage_sources(scoped, select_work(scoped, "Intake", esr_id))
-    db.close()
-    with model_evidence_scope(db, _user, state, esr_id):
-        review = generate_stage_review(scoped, "Intake", esr_id, document_checklist=True)
+    if not settings.ai_enabled:
+        raise PublicError(503, "Document review is not enabled for this workspace.")
 
-    state = get_state(db)
-    verify_staff_evidence(db, _user, state, esr_id, disclosure=True)
+    verify_staff_evidence(db, _user, state, esr_id)
     scoped = project_workspace(db, _user, state, only_esr=esr_id)
-    if sources != stage_sources(scoped, select_work(scoped, "Intake", esr_id)):
-        raise PublicError(409, "The Intake records changed during this review. Run the review again.")
+    work = select_work(scoped, "Intake", esr_id)
+    evidence_version = evidence_context_version(state, esr_id)
+    use_model = (external_provider_configured()
+                 and model_case_allowed(state, esr_id)
+                 and has_permission(_user, "privacy:model:disclose"))
+    if use_model:
+        try:
+            verify_staff_evidence(db, _user, state, esr_id, disclosure=True)
+        except SecurityRejection as exc:
+            # Locally eligible fixture evidence may lack a disclosable original.
+            if exc.reason not in {"document_unapproved", "document_original_missing"}:
+                raise
+            use_model = False
+    if use_model:
+        sources = stage_sources(scoped, work)
+        db.close()
+        with model_evidence_scope(db, _user, state, esr_id, "intake.review_documents") as execution:
+            review = generate_stage_review(scoped, "Intake", esr_id, document_checklist=True)
+
+        state = get_state(db, initialize=False)
+        require_publication(execution)
+        verify_staff_evidence(db, _user, state, esr_id, disclosure=True)
+        scoped = project_workspace(db, _user, state, only_esr=esr_id)
+        if (evidence_version != evidence_context_version(state, esr_id)
+                or sources != stage_sources(scoped, select_work(scoped, "Intake", esr_id))):
+            raise PublicError(409, "The Intake records changed during this review. Run the review again.")
+    else:
+        review = local_intake_review(scoped, work)
+    revalidate_staff_access(db, _user, state, {esr_id})
     now = timestamp()
     key = f"document-review-{esr_id}"
     item = {**record(key, now), "esrId": esr_id, "entityId": esr_id, "stage": "Intake",
             "title": "Document review assistant", "explanation": review["overview"]["text"],
-            "rules": [], "evidenceDocumentIds": [], "provenance": "ai-review",
+            "rules": [], "evidenceDocumentIds": [], "provenance": (
+                "deterministic-rules" if review.get("mode") == "deterministic-only" else "ai-review"
+            ),
+            "evidenceVersion": evidence_version,
             "decision": "pending", "documentReview": {**review, "reviewId": str(uuid4()), "format": "checklist"}}
     state["aiInsightsById"][key] = item
     _save_intake_snapshot(db, state, now)
@@ -160,6 +185,10 @@ def decide_document_review(esr_id: str, body: DocumentReviewDecision,
     item = state["aiInsightsById"].get(f"document-review-{esr_id}")
     if not item or item.get("documentReview", {}).get("reviewId") != body.reviewId:
         raise PublicError(409, "This review has been replaced. Open the current review to record a decision.")
+    if item.get("evidenceVersion") != evidence_context_version(state, esr_id):
+        raise PublicError(409, "The evidence changed. Run a new document review before deciding.")
+    verify_staff_evidence(db, user, state, esr_id)
+    revalidate_staff_access(db, user, state, {esr_id})
     if item["decision"] != body.decision:
         now = timestamp()
         touch(item, now, decision=body.decision, decidedBy=user.user_id, decidedAt=now)
@@ -857,6 +886,7 @@ def reinspect_document(
         failure = exc
     original.inspected_at = datetime.fromisoformat(now)
     touch(doc, now, security={
+        **(doc.get("security") or {}),
         "status": original.scan_status, "policyVersion": original.policy_version, "originalId": document_id,
     })
     revalidate_staff_access(db, user, state, {esr_id})

@@ -79,6 +79,7 @@ _DECLARED_FIELDS = {
         quarantineRetentionYears quarantinedAt reviewedAt uploadedDocument uploadedDocumentId
     """,
     "evidenceDocumentsById": """
+        aiContentStatus
         esrId title category sourceReference sourceHash security administrativeOnly pageCount
         classifiedPageCount unreadablePageCount classificationStatus contentionIds syntheticExcerpts
         sections quality extractedData processing isDuplicate duplicateOf wrongPatient isUnreadable

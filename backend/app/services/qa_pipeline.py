@@ -17,6 +17,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.security.ai.runtime import external_provider_configured, publication_allowed
 from app.core.database import SessionLocal
 from app.models import AuditEvent, OutboxJob, Stage5QAAuditJob
 from app.services.agent_prompts import (
@@ -398,6 +399,8 @@ def _collect_qa_evidence_inventory(
             )
             continue
         result = results_by_id.get(order.get("resultId") or "")
+        if result and (result.get("esrId") != esr_id or result.get("orderId") != oid):
+            result = None
         if not result:
             unavailable_count += 1
             human_inspect_count += 1
@@ -606,13 +609,13 @@ def _validate_qa_audit_payload(
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
     try:
         data = json.loads(cleaned)
-    except Exception as exc:
-        return None, [f"Invalid JSON: {exc}"]
+    except (ValueError, RecursionError):
+        return None, ["Invalid JSON."]
 
     try:
         validated = QAAuditLLMResult.model_validate(data).model_dump()
-    except Exception as exc:
-        return None, [f"Schema error: {exc}"]
+    except ValueError:
+        return None, ["Schema error."]
 
     for idx, w in enumerate(validated.get("warnings") or []):
         if w.get("severity") not in {"review", "advisory"}:
@@ -620,12 +623,12 @@ def _validate_qa_audit_payload(
         cited = list(w.get("sourceIds") or [])
         bad_ids = [sid for sid in cited if sid not in valid_source_ids]
         if bad_ids:
-            errors.append(f"warnings[{idx}].sourceIds contains invalid IDs: {bad_ids}")
+            errors.append(f"warnings[{idx}].sourceIds contains invalid IDs.")
             continue
         if source_lookup and cited:
             empty_refs = [sid for sid in cited if not str((source_lookup.get(sid) or {}).get("text") or "").strip()]
             if empty_refs:
-                errors.append(f"warnings[{idx}].sourceIds reference empty records: {empty_refs}")
+                errors.append(f"warnings[{idx}].sourceIds reference empty records.")
 
     if errors:
         return None, errors
@@ -744,9 +747,9 @@ def run_guarded_qa_audit_llm(context: dict, max_repair_attempts: int = 2) -> dic
         "valid_source_ids": valid_ids,
         "source_lookup": source_lookup,
         "attempt": 0,
-        "max_attempts": max_repair_attempts,
+        "max_attempts": min(max(0, max_repair_attempts), 2),
         "errors": [],
-    })
+    }, graph_state=QAAuditGraphState)
     parsed = out.get("parsed")
     if parsed:
         return {
@@ -1252,6 +1255,22 @@ def finish_qa_audit_job(job_id: str, lease: str, review_id: str, *, force: bool 
     expected_digest = ""
     authorized_payload: dict[str, Any] = {}
 
+    def current_authorized_revision(db, state, review):
+        from app.services.intake_store import worker_evidence_manifest
+        from app.security.errors import PublicError, SecurityRejection
+        from app.security.workflow.bindings import qa_subject, verify_attestation
+
+        if review.get("versionId") != expected_version_id or compute_qa_evidence_digest(state, review_id) != expected_digest:
+            return False
+        manifest = worker_evidence_manifest(db, authorized_payload, str(review.get("esrId") or ""))
+        if manifest is None:
+            return False
+        try:
+            verify_attestation(state, qa_subject(state, review), manifest)
+        except (PublicError, SecurityRejection):
+            return False
+        return True
+
     # Phase 1: Claim Stage5QAAuditJob metadata & compute AI/rules without holding DB write lock across LLM calls
     with SessionLocal() as db:
         outbox = db.scalar(select(OutboxJob).where(OutboxJob.id == job_id))
@@ -1286,8 +1305,7 @@ def finish_qa_audit_job(job_id: str, lease: str, review_id: str, *, force: bool 
         if not expected_digest:
             expected_digest = compute_qa_evidence_digest(state, review_id)
 
-        from app.services.intake_store import worker_evidence_allowed
-        if not worker_evidence_allowed(db, authorized_payload, str(review.get("esrId") or "")):
+        if not current_authorized_revision(db, state, review):
             if qa_job_id:
                 db.execute(update(Stage5QAAuditJob).where(Stage5QAAuditJob.job_id == qa_job_id)
                            .values(status="blocked", last_error="Authorization unavailable before AI review.", updated_at=datetime.now(UTC)))
@@ -1298,7 +1316,7 @@ def finish_qa_audit_job(job_id: str, lease: str, review_id: str, *, force: bool 
 
         audit_out = run_qa_audit_for_state(
             None, state, review_id,
-            allow_llm=settings.intake_provider == "azure-openai", force=force,
+            allow_llm=external_provider_configured(), force=force,
         )
         computed_ai = dict(audit_out.get("aiAudit") or {})
         computed_coverage = dict(audit_out.get("evidenceCoverage") or {})
@@ -1315,8 +1333,8 @@ def finish_qa_audit_job(job_id: str, lease: str, review_id: str, *, force: bool 
             current_job = db.get(OutboxJob, job_id)
             latest_state = get_state(db, initialize=False)
             latest_review = (latest_state.get("qaReviewsById") or {}).get(review_id)
-            if (not current_job or current_job.status != lease or not latest_review or
-                    not worker_evidence_allowed(db, authorized_payload, str(latest_review.get("esrId") or ""))):
+            if (not current_job or current_job.status != lease or not latest_review or not publication_allowed() or
+                    not current_authorized_revision(db, latest_state, latest_review)):
                 if current_job and current_job.status == lease:
                     current_job.status = "blocked"
                     if qa_job_id:

@@ -1,8 +1,13 @@
 from contextlib import contextmanager
+from hashlib import sha256
+import json
 
 from sqlalchemy.orm import Session
 
 from app.core.security import CurrentUser
+from app.models import CaseOrganization
+from app.security.ai.policy import COMMON_PERMISSIONS, OPERATIONS
+from app.security.ai.runtime import execution_scope
 from app.security.authorization import require_case_access, revalidate_staff_access
 from app.security.documents.storage import InspectedDocument, require_case_evidence
 from app.security.documents.scanner import ScanStatus
@@ -38,25 +43,30 @@ def verify_staff_evidence(db: Session, actor: CurrentUser, state: dict, esr_id: 
 
 @contextmanager
 def model_evidence_scope(
-    db: Session, actor: CurrentUser, state: dict, esr_id: str, *,
+    db: Session, actor: CurrentUser, state: dict, esr_id: str, operation: str, *,
     upload: InspectedDocument | None = None,
+    permission: str | None = None,
 ):
-    from app.services.intake_processing import model_disclosure_check
-
     bind = db.get_bind()
-    initial = _case_versions(state, esr_id)
+    initial = evidence_context_version(state, esr_id)
+    org = db.get(CaseOrganization, esr_id)
+    organization = org.organization_id if org else None
+    required = COMMON_PERMISSIONS | {OPERATIONS[operation].permission or permission}
 
     def current() -> bool:
-        if upload is not None and upload.scan.status != ScanStatus.CLEAN:
+        if upload is not None and (upload.synthetic_only or upload.scan.status != ScanStatus.CLEAN):
             return False
-        if actor.role != "staff" or not {"ai:review", "privacy:model:disclose"} <= actor.permissions:
+        if actor.role != "staff" or not required <= actor.permissions:
             return False
         try:
             with Session(bind) as fresh:
                 latest = get_state(fresh, initialize=False)
+                latest_org = fresh.get(CaseOrganization, esr_id)
+                if latest_org is None or latest_org.organization_id != organization:
+                    return False
                 if not model_case_allowed(latest, esr_id):
                     return False
-                if _case_versions(latest, esr_id) != initial:
+                if evidence_context_version(latest, esr_id) != initial:
                     return False
                 evidence_scope(fresh, latest, esr_id, lambda case: revalidate_staff_access(
                     fresh, actor, latest, {case},
@@ -65,12 +75,15 @@ def model_evidence_scope(
         except SecurityRejection:
             return False
 
-    token = model_disclosure_check.set(current)
-    try:
-        with model_privacy_scope(actor.user_id, state):
-            yield
-    finally:
-        model_disclosure_check.reset(token)
+    with execution_scope(
+        operation, actor=actor.user_id, role=actor.role, esr_id=esr_id,
+        organization=organization, evidence_version=initial, authorized=current, permission=permission,
+    ) as execution, model_privacy_scope(actor.user_id, state):
+        yield execution
+
+
+def evidence_context_version(state: dict, esr_id: str) -> str:
+    return sha256(json.dumps(_case_versions(state, esr_id), sort_keys=True).encode()).hexdigest()
 
 
 def _case_versions(state, esr_id) -> tuple:
@@ -79,13 +92,30 @@ def _case_versions(state, esr_id) -> tuple:
     while esr_id and esr_id not in visited and len(visited) < 8:
         visited.add(esr_id)
         esr = (state.get("esrsById") or {}).get(esr_id) or {}
+        records.append({
+            key: esr.get(key) for key in ("veteranId", "contentionIds", "intakeStatus", "workflowClosedAt")
+        })
         docs = state.get("evidenceDocumentsById") or {}
+        contentions = state.get("contentionsById") or {}
+        ids = set(esr.get("evidenceDocumentIds") or [])
+        for cid in esr.get("contentionIds") or []:
+            ids.update((contentions.get(cid) or {}).get("evidenceDocumentIds") or [])
+        for fact in (state.get("clinicalFactsById") or {}).values():
+            if fact.get("esrId") == esr_id:
+                source = fact.get("documentId") or fact.get("sourceDocumentId")
+                if source:
+                    ids.add(source)
         records.append((esr_id, {
-            doc_id: docs.get(doc_id) for doc_id in esr.get("evidenceDocumentIds") or []
+            doc_id: docs.get(doc_id) for doc_id in ids
         }))
+        records.append({
+            key: {item_id: item for item_id, item in (state.get(key) or {}).items()
+                  if item.get("esrId") == esr_id}
+            for key in ("contentionsById", "examinationsById", "appointmentsById", "diagnosticOrdersById")
+        })
         for key in ("dbqsById", "diagnosticResultsById"):
             records.append({
-                item_id: item.get("uploadedDbqDocument") or item.get("uploadedDocument")
+                item_id: item
                 for item_id, item in (state.get(key) or {}).items()
                 if item.get("esrId") == esr_id
             })

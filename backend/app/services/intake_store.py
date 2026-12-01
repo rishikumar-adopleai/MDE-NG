@@ -10,7 +10,9 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import SessionLocal
-from app.models import OutboxJob
+from app.models import CaseOrganization, OutboxJob
+from app.security.ai.policy import COMMON_PERMISSIONS, OPERATIONS
+from app.security.ai.runtime import execution_scope, external_provider_configured, publication_allowed
 from app.security.documents.scanner import ScanStatus
 from app.security.documents.storage import (
     InspectedDocument,
@@ -20,7 +22,7 @@ from app.security.documents.storage import (
 )
 from app.security.errors import PublicError, SecurityRejection
 from app.services.intake_common import example_claimant
-from app.services.intake_processing import DocumentProcessingError, model_disclosure_check, process_document
+from app.services.intake_processing import DocumentProcessingError, process_document
 from app.services.intake_view import (
     EVIDENCE_CATEGORIES,
     READABLE_EVIDENCE_BLOCKER,
@@ -262,7 +264,7 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
                 db.commit()
                 return
             esr = state["esrsById"][doc["esrId"]]
-            if not background_job_authorized(db, job.payload or {}, esr["id"]):
+            if not background_job_authorized(db, job.payload or {}, esr["id"]) or not publication_allowed():
                 job.status = "blocked"
                 db.commit()
                 return
@@ -274,7 +276,8 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
                 return
             now = timestamp()
             mismatch = result.get("quality", {}).get("claimantMatch") == "mismatch"
-            needs_review = bool(result.get("error") or result.get("unreadablePages") or mismatch)
+            suspicious = result.get("aiContentStatus") == "human-review-required"
+            needs_review = bool(result.get("error") or result.get("unreadablePages") or mismatch or suspicious)
             facts = {
                 "provider": result.get("provider", settings.intake_provider), "status": "needs-review" if needs_review else "indexed",
                 "finishedAt": now,
@@ -292,6 +295,7 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
                 for page in pages for key in doc["contentionIds"]
             ]
             touch(doc, now, processing=facts, category=result.get("category", "other"),
+                  aiContentStatus=result.get("aiContentStatus", "eligible"),
                   pageCount=result.get("pageCount", 0), classifiedPageCount=result.get("readablePages", 0),
                   unreadablePageCount=result.get("unreadablePages", 0), syntheticExcerpts=excerpts,
                   sections=result.get("sections", []), quality=result.get("quality", {}),
@@ -304,7 +308,9 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
                     **record(issue_id, now), "esrId": esr["id"], "documentId": document_id,
                     "title": "Document requires staff review", "status": "open", "sourceReference": doc["sourceReference"],
                     "kind": "metadata-incomplete" if mismatch else "unreadable-pages" if doc["unreadablePageCount"] else "metadata-incomplete",
-                    "detail": "Claimant identity mismatch flagged in document text." if mismatch else (result.get("error") or f"{doc['unreadablePageCount']} page(s) have no readable text layer."),
+                    "detail": ("Document text requires staff review before model processing." if suspicious else
+                               "Claimant identity mismatch flagged in document text." if mismatch else
+                               result.get("error") or f"{doc['unreadablePageCount']} page(s) have no readable text layer."),
                 }
             elif issue_id in issues:
                 touch(issues[issue_id], now, status="resolved", resolution="Document successfully reprocessed.")
@@ -369,8 +375,6 @@ def background_job_authorized(db: Session, payload: dict, esr_id: str) -> bool:
     actor_id = payload.get("authorizedActor")
     permissions = staff_workspace_snapshot(str(actor_id)) if actor_id else None
     required = set(payload.get("authorizedPermissions") or [])
-    if settings.intake_provider == "azure-openai":
-        required.add("ai:review")
     if permissions is None or not required.issubset(permissions):
         return False
     try:
@@ -382,7 +386,7 @@ def background_job_authorized(db: Session, payload: dict, esr_id: str) -> bool:
     return True
 
 
-def worker_evidence_allowed(db: Session, payload: dict, esr_id: str, *, disclosure=False) -> bool:
+def worker_evidence_manifest(db: Session, payload: dict, esr_id: str, *, disclosure=False) -> dict | None:
     from app.security.documents.access import evidence_scope
     from app.security.request_context import request_id
 
@@ -391,11 +395,14 @@ def worker_evidence_allowed(db: Session, payload: dict, esr_id: str, *, disclosu
             raise SecurityRejection(404, "case_access_denied", "Case not found.")
 
     try:
-        evidence_scope(db, get_state(db, initialize=False), esr_id, check_case, disclosure=disclosure)
+        return evidence_scope(db, get_state(db, initialize=False), esr_id, check_case, disclosure=disclosure)
     except SecurityRejection as exc:
         logger.warning("Worker evidence rejected. reason=%s request_id=%s", exc.reason, request_id.get())
-        return False
-    return True
+        return None
+
+
+def worker_evidence_allowed(db: Session, payload: dict, esr_id: str, *, disclosure=False) -> bool:
+    return worker_evidence_manifest(db, payload, esr_id, disclosure=disclosure) is not None
 
 
 def enqueue_triage_job(db: Session, esr_id: str, *, actor_id: str, force: bool = False,
@@ -467,7 +474,7 @@ def finish_triage_job(job_id: str, lease: str, esr_id: str, *, force: bool = Fal
                     and existing_proc.get("status") == "completed"
                     and existing_dossier
                     and existing_dossier.get("sourceDigest") == expected_digest
-                    and (settings.intake_provider != "azure-openai" or existing_dossier.get("aiAttempted"))
+                    and (not external_provider_configured() or existing_dossier.get("aiAttempted"))
                 ):
                     job.status = "completed"
                     db.commit()
@@ -497,7 +504,7 @@ def finish_triage_job(job_id: str, lease: str, esr_id: str, *, force: bool = Fal
             actor = str(payload.get("authorizedActor") or "")
             snapshot_state = get_state(db)
         expected_digest = expected_digest or compute_current_esr_digest(snapshot_state, esr_id)
-        allow_llm = settings.intake_provider == "azure-openai"
+        allow_llm = external_provider_configured()
         computed_state = deepcopy(snapshot_state)
         try:
             dossier = run_triage_pipeline_for_state(computed_state, esr_id, allow_llm=allow_llm, force=force)
@@ -508,7 +515,7 @@ def finish_triage_job(job_id: str, lease: str, esr_id: str, *, force: bool = Fal
                 if not job or job.status != lease:
                     return
                 payload = dict(job.payload or {})
-                if not worker_evidence_allowed(db, payload, esr_id):
+                if not worker_evidence_allowed(db, payload, esr_id) or not publication_allowed():
                     job.status = "blocked"
                     if triage_job_id:
                         finalize_triage_job(db, triage_job_id, "blocked",
@@ -622,13 +629,17 @@ def process_next_job() -> bool:
             esr_id = str(review.get("esrId") or esr_id)
     actor_id = payload.get("authorizedActor")
     original = None
-    from app.security.documents.access import _case_versions
+    from app.security.documents.access import evidence_context_version
 
-    source_versions = ()
+    source_version = ""
+    organization = None
     with SessionLocal() as db:
         authorized = bool(esr_id and background_job_authorized(db, payload, esr_id))
         if authorized:
             state = get_state(db, initialize=False)
+            org = db.get(CaseOrganization, esr_id)
+            organization = org.organization_id if org else None
+            source_version = evidence_context_version(state, esr_id)
             try:
                 if task_name == TASK_NAME:
                     doc = (state.get("evidenceDocumentsById") or {}).get(payload.get("documentId")) or {}
@@ -637,7 +648,6 @@ def process_next_job() -> bool:
                     )
                 else:
                     authorized = worker_evidence_allowed(db, payload, esr_id)
-                    source_versions = _case_versions(state, esr_id)
             except SecurityRejection as exc:
                 logger.warning("Document security blocked worker job (%s).", exc.reason)
                 authorized = False
@@ -650,20 +660,32 @@ def process_next_job() -> bool:
         auth_event("background_job_authorization_denied", "job_authority_missing_or_revoked",
                    str(actor_id) if actor_id else None, outcome="failure")
         return True
+    operation = {
+        TASK_NAME: "intake.extract_document",
+        TRIAGE_TASK_NAME: "triage.prepare_dossier",
+        QA_TASK_NAME: "qa.audit_report",
+    }[task_name]
+
     def still_authorized() -> bool:
         from app.security.authorization import staff_workspace_snapshot
         from app.security.privacy_model import model_case_allowed
 
         with SessionLocal() as db:
             job = db.get(OutboxJob, job_id)
-            if job is None or job.status != lease:
+            if job is None or job.status != lease or int(time.time()) >= int(lease.removeprefix("run:")):
                 return False
             latest_payload = job.payload or {}
             if latest_payload != payload or not background_job_authorized(db, latest_payload, esr_id):
                 return False
             state = get_state(db, initialize=False)
             permissions = staff_workspace_snapshot(str(actor_id)) or frozenset()
-            if not {"ai:review", "privacy:model:disclose"} <= permissions or not model_case_allowed(state, esr_id):
+            latest_org = db.get(CaseOrganization, esr_id)
+            if latest_org is None or latest_org.organization_id != organization:
+                return False
+            required = COMMON_PERMISSIONS | {OPERATIONS[operation].permission}
+            if not required <= permissions or not model_case_allowed(state, esr_id):
+                return False
+            if evidence_context_version(state, esr_id) != source_version:
                 return False
             try:
                 if task_name == QA_TASK_NAME and (
@@ -676,30 +698,32 @@ def process_next_job() -> bool:
                     verified_original(db, payload["documentId"], esr_id, payload["sha256"],
                                       doc=doc, disclosure=True)
                 else:
-                    if _case_versions(state, esr_id) != source_versions:
-                        return False
-
                     return worker_evidence_allowed(db, latest_payload, esr_id, disclosure=True)
                 return True
             except SecurityRejection as exc:
                 logger.warning("Document security blocked model disclosure (%s).", exc.reason)
                 return False
 
-    check_token = model_disclosure_check.set(still_authorized)
-    try:
-        from app.security.privacy_model import model_privacy_scope
+    from app.security.privacy_model import model_case_allowed, model_privacy_scope
 
-        case = (state.get("esrsById") or {}).get(esr_id) or {}
-        veteran = (state.get("veteransById") or {}).get(case.get("veteranId")) or {}
-        with model_privacy_scope(str(actor_id), state):
-            _run_authorized_job(job_id, task_name, lease, payload, original, veteran.get("displayName"))
-    finally:
-        model_disclosure_check.reset(check_token)
+    case = (state.get("esrsById") or {}).get(esr_id) or {}
+    veteran = (state.get("veteransById") or {}).get(case.get("veteranId")) or {}
+    doc = (state.get("evidenceDocumentsById") or {}).get(payload.get("documentId")) or {}
+    local_only = not model_case_allowed(state, esr_id) or (doc.get("security") or {}).get("syntheticOnly")
+    with execution_scope(
+        operation, actor=str(actor_id), role="staff", esr_id=esr_id,
+        organization=organization, evidence_version=source_version,
+        authorized=still_authorized, lease=lease,
+    ), model_privacy_scope(str(actor_id), state):
+        _run_authorized_job(
+            job_id, task_name, lease, payload, original, veteran.get("displayName"),
+            local_only=bool(local_only),
+        )
     return True
 
 
 def _run_authorized_job(job_id: str, task_name: str, lease: str, payload: dict, original,
-                        claimant_name: str | None = None) -> None:
+                        claimant_name: str | None = None, *, local_only: bool = False) -> None:
     if task_name == TRIAGE_TASK_NAME:
         finish_triage_job(job_id, lease, payload["esrId"], force=bool(payload.get("force")))
         return
@@ -712,7 +736,7 @@ def _run_authorized_job(job_id: str, task_name: str, lease: str, payload: dict, 
             original.display_filename,
             original.content,
             expected_claimant=claimant_name,
-            local_only=original.scan_status == ScanStatus.SYNTHETIC,
+            local_only=local_only or original.scan_status == ScanStatus.SYNTHETIC,
         )
     except DocumentProcessingError:
         result = {"error": "Document processing could not be completed."}

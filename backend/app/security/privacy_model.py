@@ -85,11 +85,14 @@ _REFERENCES = frozenset(
         "evidenceIds",
         "validSourceIds",
         "citation",
+        "citationLabels",
         "label",
         "sourceRefs",
     }
 )
-_OUTPUT_REFERENCES = frozenset({"source_ids", "sourceIds", "citationLabels", "contentionId"})
+_OUTPUT_REFERENCES = frozenset({
+    "source_ids", "sourceIds", "citationLabels", "contentionId", "citations",
+})
 _UNRELATED_ID = re.compile(r"(?i)\b(?:esr|vet|claimant|doc|user|acct)-[0-9a-z][0-9a-z_-]{3,}")
 
 
@@ -324,9 +327,10 @@ def protect_model_output(raw: str) -> str:
         if isinstance(value, list):
             return [validate(item, depth + 1, field_name) for item in value]
         if isinstance(value, str):
-            if field_name in _OUTPUT_REFERENCES and value in reverse:
-                # Restore only exact references issued in this authorized disclosure.
-                return reverse[value]
+            if field_name in _OUTPUT_REFERENCES:
+                if value in reverse:
+                    return reverse[value]
+                _deny("model_output_unissued_reference", output=True)
             if value != _clean_string(value, scope):
                 _deny("model_output_sensitive_text", output=True)
         return value
@@ -334,7 +338,11 @@ def protect_model_output(raw: str) -> str:
     return json.dumps(validate(result), ensure_ascii=False)
 
 
-def invoke_private(runnable, inputs):
+def invoke_private(runnable, inputs, *, graph_state=None):
     # LangChain and LangGraph otherwise honor tracing inherited from the ambient environment.
     with tracing_context(enabled=False):
+        if graph_state is not None:
+            if inputs.keys() - graph_state.__annotations__.keys():
+                raise ValueError("Unexpected AI graph input field.")
+            return runnable.invoke(inputs, config={"recursion_limit": 12})
         return runnable.invoke(inputs)

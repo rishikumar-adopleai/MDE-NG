@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from httpx import ReadTimeout
+
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
@@ -197,7 +199,7 @@ class Stage2ResilienceTests(unittest.TestCase):
                 ],
             })
 
-        with patch("app.services.triage_pipeline.settings.intake_provider", "azure-openai"), \
+        with patch("app.core.config.settings.intake_provider", "azure-openai"), \
              patch("app.services.triage_pipeline.azure_review_completion", side_effect=fake_llm), \
              patch("app.services.triage_pipeline.get_last_completion_provider", return_value="claude-sonnet-4-6"):
             summary, provider, unavailable, audit = run_guarded_triage_llm(
@@ -235,7 +237,7 @@ class Stage2ResilienceTests(unittest.TestCase):
                 ]),
             })
 
-        with patch("app.services.triage_pipeline.settings.intake_provider", "azure-openai"), \
+        with patch("app.core.config.settings.intake_provider", "azure-openai"), \
              patch("app.services.triage_pipeline.azure_review_completion", side_effect=stringified_llm), \
              patch("app.services.triage_pipeline.get_last_completion_provider", return_value="claude-sonnet-4-6"):
             summary, provider, unavailable, audit = run_guarded_triage_llm(
@@ -274,7 +276,7 @@ class Stage2ResilienceTests(unittest.TestCase):
                 ],
             })
 
-        with patch("app.services.triage_pipeline.settings.intake_provider", "azure-openai"), \
+        with patch("app.core.config.settings.intake_provider", "azure-openai"), \
              patch("app.services.triage_pipeline.azure_review_completion", side_effect=batch_llm), \
              patch("app.services.triage_pipeline.get_last_completion_provider", return_value="azure-openai"):
             dossier = run_triage_pipeline_for_state(state, "esr-1", allow_llm=True, force=True)
@@ -293,7 +295,7 @@ class Stage2ResilienceTests(unittest.TestCase):
         secondary = self.enterContext(patch.object(
             router, "_call_secondary", return_value=('{"caseOverview":"ok"}', "native-tool-schema"),
         ))
-        with patch.object(router, "_call_azure", side_effect=RuntimeError("azure timeout")) as azure:
+        with patch.object(router, "_call_azure", side_effect=ReadTimeout("azure timeout")) as azure:
             out = router.execute("triage_case_summary", {}, "inst", [], max_tokens=1200)
             self.assertEqual(azure.call_count, 2)
         self.assertIn("caseOverview", out)

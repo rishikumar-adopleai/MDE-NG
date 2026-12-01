@@ -4,8 +4,6 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Callable
-from contextvars import ContextVar
 from typing import Any, Literal, TypedDict
 
 import httpx
@@ -15,6 +13,8 @@ from langgraph.graph import StateGraph, START, END
 from pydantic import BaseModel, ConfigDict
 
 from app.core.config import settings
+from app.security.ai.content import EVIDENCE_INSTRUCTIONS, output_json, suspicious_evidence
+from app.security.ai.runtime import AIPolicyDenied, active_execution, event, external_provider_configured
 from app.security.documents.binary import inspect_binary
 from app.security.documents.policy import MAX_FILE_BYTES, MAX_PAGES, parse_xml
 from app.security.errors import SecurityRejection
@@ -148,40 +148,114 @@ class ModelDisclosureDenied(DocumentProcessingError):
     """A policy denial must not be retried or sent to a fallback provider."""
 
 
-model_disclosure_check: ContextVar[Callable[[], bool] | None] = ContextVar(
-    "model_disclosure_check", default=None,
-)
-
-
-def _require_model_disclosure() -> None:
-    if settings.intake_provider != "azure-openai":
-        raise ModelDisclosureDenied("External model access is disabled for this provider mode.")
-    check = model_disclosure_check.get()
-    if check is None or not check():
-        from app.security.authentication_events import auth_event
-
-        auth_event("privacy_model_input_denied", "model_authority_missing_or_changed", outcome="failure")
-        raise ModelDisclosureDenied("The current worker job is no longer authorized.")
+def _model_denial(exc: AIPolicyDenied) -> ModelDisclosureDenied:
+    try:
+        execution = active_execution()
+    except AIPolicyDenied:
+        event("ai_policy_denied", exc.reason)
+    else:
+        if execution.denial is None:
+            execution.denial = exc.reason
+            event("ai_policy_denied", exc.reason)
+    return ModelDisclosureDenied("AI processing was blocked by the execution policy.")
 
 
 def _private_model_input(url: str, purpose: str, sources: list[dict]) -> list[dict]:
     from app.security.privacy_model import PrivacyDisclosureDenied, prepare_model_input
 
-    _require_model_disclosure()
     try:
+        execution = active_execution(purpose)
+        execution.check()
+        # Check untrusted context before Layer 5 truncation can hide suspicious material.
+        if len(json.dumps(sources, ensure_ascii=False)) > execution.context.policy.max_input_chars:
+            execution.deny("ai_input_limit")
+        if suspicious_evidence(sources):
+            execution.deny("ai_suspicious_evidence")
         return prepare_model_input(url, settings.privacy_model_origins, purpose, sources)
+    except AIPolicyDenied as exc:
+        raise _model_denial(exc) from exc
     except PrivacyDisclosureDenied as exc:
-        raise ModelDisclosureDenied("External model disclosure was denied.") from exc
+        raise _model_denial(AIPolicyDenied("ai_privacy_input_denied")) from exc
 
 
 def _private_model_output(content: str) -> str:
     from app.security.privacy_model import PrivacyDisclosureDenied, protect_model_output
 
-    _require_model_disclosure()
     try:
+        execution = active_execution()
+        execution.check()
+        output_json(content, min(60_000, execution.context.policy.max_output_tokens * 14))
         return protect_model_output(content)
+    except AIPolicyDenied as exc:
+        raise _model_denial(exc) from exc
     except PrivacyDisclosureDenied as exc:
-        raise ModelDisclosureDenied("The model response could not be accepted.") from exc
+        raise _model_denial(AIPolicyDenied("ai_privacy_output_denied")) from exc
+
+
+def _bounded_post(url, *, json, headers, timeout, deadline):
+    # Read at most 256 KiB of the provider envelope before deserializing it.
+    with httpx.Client(
+        timeout=httpx.Timeout(timeout, connect=min(8.0, timeout)),
+        follow_redirects=False, trust_env=False,
+    ) as client, client.stream("POST", url, json=json, headers={
+        **headers, "Accept-Encoding": "identity",
+    }) as response:
+        if response.is_redirect:
+            raise AIPolicyDenied("ai_provider_redirect")
+        if response.headers.get("content-encoding", "identity").lower() != "identity":
+            raise AIPolicyDenied("ai_provider_encoding")
+        body = bytearray()
+        chunks = (response.content,) if response.is_stream_consumed else response.iter_raw()
+        for chunk in chunks:
+            if time.monotonic() >= deadline:
+                raise AIPolicyDenied("ai_deadline")
+            if len(body) + len(chunk) > 256 * 1024:
+                raise AIPolicyDenied("ai_provider_body_limit")
+            body.extend(chunk)
+        return httpx.Response(response.status_code, content=bytes(body), request=response.request)
+
+
+def _send_model(schema_name, publisher, url, *, payload, headers, timeout):
+    try:
+        execution = active_execution(schema_name)
+        deadline = execution.start_call(schema_name, publisher)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            execution.deny("ai_deadline")
+        return _bounded_post(
+            url, json=payload, headers=headers, timeout=min(timeout, remaining), deadline=deadline,
+        )
+    except AIPolicyDenied as exc:
+        raise _model_denial(exc) from exc
+
+
+def _limit_output_tokens(schema_name: str, max_tokens: int) -> int:
+    return min(max(1, max_tokens), active_execution(schema_name).context.policy.max_output_tokens)
+
+
+def _provider_choice(response) -> dict:
+    if 400 <= response.status_code < 500 and response.status_code not in (408, 429):
+        raise _model_denial(AIPolicyDenied("ai_provider_request_rejected"))
+    response.raise_for_status()
+    try:
+        choice = response.json()["choices"][0]
+        if not isinstance(choice, dict) or not isinstance(choice.get("message"), dict):
+            raise ValueError("Invalid response envelope.")
+        return choice
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise _model_denial(AIPolicyDenied("ai_invalid_output")) from exc
+
+
+def _tool_format_unsupported(response) -> bool:
+    if response.status_code not in (400, 404, 422):
+        return False
+    try:
+        error = response.json()["error"]
+        return error.get("param") in ("tools", "tool_choice") and error.get("code") in (
+            "unsupported_parameter", "unsupported_value", "tool_not_supported",
+        )
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
 
 
 def extract_xml_text(content: bytes) -> list[str]:
@@ -279,30 +353,6 @@ def azure_suggest(sample: list[dict]) -> ReviewSuggestion:
         raise DocumentProcessingError("The AI summary contained invalid or missing citations.") from exc
 
 
-def _strip_json_fences(content: str) -> str:
-    text = content.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"\s*```$", "", text)
-    return text.strip()
-
-
-def _extract_json_object(content: str) -> str:
-    """Strip markdown fences and isolate the outermost JSON object if prose surrounds it."""
-    cleaned = _strip_json_fences(content)
-    try:
-        json.loads(cleaned)
-        return cleaned
-    except ValueError:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start != -1 and end > start:
-            candidate = cleaned[start : end + 1]
-            json.loads(candidate)
-            return candidate
-        raise
-
-
 class AgenticModelRouter:
     """
     Resilient Model Router with bounded retry, adaptive timeouts, time-bounded
@@ -388,27 +438,24 @@ class AgenticModelRouter:
         request = {
             "model": settings.azure_openai_deployment,
             "messages": [
-                {"role": "system", "content": instructions},
+                {"role": "system", "content": instructions + EVIDENCE_INSTRUCTIONS},
                 {"role": "user", "content": json.dumps(sources, ensure_ascii=False)},
             ],
-            "max_completion_tokens": max_tokens,
+            "max_completion_tokens": _limit_output_tokens(schema_name, max_tokens),
             "response_format": {"type": "json_schema", "json_schema": {
                 "name": schema_name, "strict": True, "schema": schema,
             }},
         }
-        with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=8.0), follow_redirects=False, trust_env=False) as client:
-            _require_model_disclosure()
-            response = client.post(
-                url, json=request,
-                headers={"api-key": key.get_secret_value()},
-            )
-        response.raise_for_status()
-        choice = response.json()["choices"][0]
-        if choice["finish_reason"] != "stop" or choice["message"].get("refusal"):
-            raise ValueError("Incomplete suggestion from Azure.")
-        content = choice["message"]["content"]
+        response = _send_model(
+            schema_name, "primary", url, payload=request,
+            headers={"api-key": key.get_secret_value()}, timeout=read_timeout,
+        )
+        choice = _provider_choice(response)
+        if choice.get("finish_reason") != "stop" or choice["message"].get("refusal") or choice["message"].get("tool_calls"):
+            raise _model_denial(AIPolicyDenied("ai_provider_response_rejected"))
+        content = choice["message"].get("content")
         if not isinstance(content, str) or not content.strip():
-            raise ValueError("Empty suggestion from Azure.")
+            raise _model_denial(AIPolicyDenied("ai_invalid_output"))
         return _private_model_output(content)
 
     def _call_secondary(
@@ -432,6 +479,8 @@ class AgenticModelRouter:
         headers = {"Authorization": f"Bearer {key.get_secret_value().strip()}"}
         user_msg = json.dumps(_private_model_input(url, schema_name, sources), ensure_ascii=False)
         schema = protect_model_schema(schema, schema_name)
+        max_tokens = _limit_output_tokens(schema_name, max_tokens)
+        instructions += EVIDENCE_INSTRUCTIONS
 
         # Prefer provider-native structured output (function tool schema) where supported
         if self._secondary_supports_tools:
@@ -454,26 +503,38 @@ class AgenticModelRouter:
                 ],
                 "tool_choice": {"type": "function", "function": {"name": schema_name}},
             }
-            with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=8.0), follow_redirects=False, trust_env=False) as client:
-                _require_model_disclosure()
-                response = client.post(url, json=tool_payload, headers=headers)
-            if response.status_code in (400, 404, 422):
+            response = _send_model(
+                schema_name, "secondary", url, payload=tool_payload,
+                headers=headers, timeout=read_timeout,
+            )
+            if _tool_format_unsupported(response):
                 logger.info("[Model Router] Secondary gateway rejected native tool schema (%s); using JSON prompt mode.", response.status_code)
                 self._secondary_supports_tools = False
             else:
-                response.raise_for_status()
-                choice = response.json()["choices"][0]
+                choice = _provider_choice(response)
                 msg = choice.get("message") or {}
                 tool_calls = msg.get("tool_calls") or []
-                if tool_calls and isinstance(tool_calls[0], dict):
-                    fn_args = (tool_calls[0].get("function") or {}).get("arguments")
+                if msg.get("refusal") or choice.get("finish_reason") not in (
+                    "stop", "tool_calls", "end_turn", None,
+                ):
+                    raise _model_denial(AIPolicyDenied("ai_provider_response_rejected"))
+                if tool_calls:
+                    if len(tool_calls) != 1 or not isinstance(tool_calls[0], dict):
+                        raise _model_denial(AIPolicyDenied("ai_unknown_tool"))
+                    function = tool_calls[0].get("function") or {}
+                    if (tool_calls[0].get("type") != "function" or not isinstance(function, dict)
+                            or function.get("name") != schema_name):
+                        raise _model_denial(AIPolicyDenied("ai_unknown_tool"))
+                    fn_args = function.get("arguments")
                     if isinstance(fn_args, str) and fn_args.strip():
-                        return _private_model_output(_extract_json_object(fn_args)), "native-tool-schema"
+                        return _private_model_output(fn_args), "native-tool-schema"
                     if isinstance(fn_args, dict):
                         return _private_model_output(json.dumps(fn_args, ensure_ascii=False)), "native-tool-schema"
+                    raise _model_denial(AIPolicyDenied("ai_invalid_output"))
                 raw_content = msg.get("content")
                 if isinstance(raw_content, str) and raw_content.strip():
-                    return _private_model_output(_extract_json_object(raw_content)), "tool-fallback-content"
+                    return _private_model_output(raw_content), "tool-fallback-content"
+                raise _model_denial(AIPolicyDenied("ai_invalid_output"))
 
         system_prompt = (
             f"{instructions}\n\n"
@@ -488,17 +549,17 @@ class AgenticModelRouter:
             ],
             "max_tokens": max_tokens,
         }
-        with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=8.0), follow_redirects=False, trust_env=False) as client:
-            _require_model_disclosure()
-            response = client.post(url, json=payload, headers=headers)
-        response.raise_for_status()
-        choice = response.json()["choices"][0]
-        if choice.get("finish_reason") not in ("stop", "end_turn", None) or choice.get("message", {}).get("refusal"):
-            raise ValueError("Incomplete secondary LLM suggestion.")
+        response = _send_model(
+            schema_name, "secondary-json", url, payload=payload, headers=headers, timeout=read_timeout,
+        )
+        choice = _provider_choice(response)
+        msg = choice.get("message") or {}
+        if choice.get("finish_reason") not in ("stop", "end_turn", None) or msg.get("refusal") or msg.get("tool_calls"):
+            raise _model_denial(AIPolicyDenied("ai_provider_response_rejected"))
         content = choice.get("message", {}).get("content")
         if not isinstance(content, str) or not content.strip():
-            raise ValueError("Empty secondary LLM suggestion.")
-        return _private_model_output(_extract_json_object(content)), "json-prompt"
+            raise _model_denial(AIPolicyDenied("ai_invalid_output"))
+        return _private_model_output(content), "json-prompt"
 
     def execute(
         self,
@@ -533,7 +594,7 @@ class AgenticModelRouter:
                 return content
             except ModelDisclosureDenied:
                 raise
-            except Exception as first_exc:
+            except (httpx.TransportError, httpx.HTTPStatusError) as first_exc:
                 retries += 1
                 logger.warning("[Model Router] Primary Azure call failed (%s). Retrying 1 time...", type(first_exc).__name__)
                 time.sleep(0.5)
@@ -553,22 +614,23 @@ class AgenticModelRouter:
                     return content
                 except ModelDisclosureDenied:
                     raise
-                except Exception as retry_exc:
+                except (httpx.TransportError, httpx.HTTPStatusError) as retry_exc:
                     failover_triggered = True
                     with self._lock:
                         self.azure_circuit_open_until = time.monotonic() + self.CIRCUIT_COOLDOWN_SECONDS
                         self.active_primary = "secondary"
                         self.failover_count += 1
                     logger.warning(
-                        "[Model Router] Primary Azure failed after retry (%s). Circuit opened for %.0fs; routing to Secondary (%s).",
+                        "[Model Router] Primary Azure failed after retry (%s). Circuit opened for %.0fs.",
                         type(retry_exc).__name__,
                         self.CIRCUIT_COOLDOWN_SECONDS,
-                        settings.secondary_llm_model,
                     )
                     if not self._has_secondary():
                         raise DocumentProcessingError(f"AI review service error: {type(retry_exc).__name__}") from retry_exc
 
         if self._has_secondary():
+            if failover_triggered:
+                event("ai_fallback_attempted", "transient_primary_failure")
             sec_model_name = (settings.secondary_llm_model or "secondary-llm").strip()
             try:
                 content, structured_mode = self._call_secondary(
@@ -585,7 +647,7 @@ class AgenticModelRouter:
                 return content
             except ModelDisclosureDenied:
                 raise
-            except Exception as first_exc:
+            except (httpx.TransportError, httpx.HTTPStatusError) as first_exc:
                 retries += 1
                 logger.warning("[Model Router] Secondary call failed (%s). Retrying 1 time.", type(first_exc).__name__)
                 time.sleep(0.5)
@@ -604,7 +666,7 @@ class AgenticModelRouter:
                     return content
                 except ModelDisclosureDenied:
                     raise
-                except Exception as retry_exc:
+                except (httpx.TransportError, httpx.HTTPStatusError) as retry_exc:
                     logger.error("[Model Router] Secondary failed after retry (%s).", type(retry_exc).__name__)
                     self._record_audit("local", {
                         "provider": "local",
@@ -641,9 +703,18 @@ def azure_review_completion(
     max_tokens: int = 700,
     timeout_seconds: float | None = None,
 ) -> str:
-    return _global_model_router.execute(
+    from app.security.ai.validation import validate_completion
+
+    result = _global_model_router.execute(
         schema_name, schema, instructions, sources, max_tokens=max_tokens, timeout_seconds=timeout_seconds
     )
+    try:
+        execution = active_execution(schema_name)
+        validate_completion(schema_name, result, sources)
+        execution.accepted = True
+    except AIPolicyDenied as exc:
+        raise _model_denial(exc) from exc
+    return result
 
 
 def derive_document_title(filename: str, sample_text: str, category: str) -> str:
@@ -958,7 +1029,7 @@ def run_langchain_classification(
     sample: list[dict], *, local_only: bool = False,
 ) -> tuple[ReviewSuggestion, str, bool]:
     """Run LangChain classification chain with approved LLM or expert local engine."""
-    provider = "local" if local_only else settings.intake_provider
+    provider = "azure-openai" if not local_only and external_provider_configured() else "local"
     ai_unavailable = False
     if provider == "azure-openai":
         try:
@@ -1002,6 +1073,7 @@ class IntakeWorkflowState(TypedDict, total=False):
     excerpts: list[dict]
     provider: str
     ai_unavailable: bool
+    ai_content_status: str
     retryable: bool
     error: str | None
 
@@ -1067,8 +1139,11 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
             "sections": [],
         }
 
-    local_only = bool(state.get("local_only"))
-    provider = "local" if local_only else settings.intake_provider
+    suspicious = suspicious_evidence([{"text": text} for text in pages.values()])
+    if suspicious:
+        event("ai_human_review_required", "ai_suspicious_evidence")
+    local_only = bool(state.get("local_only")) or suspicious
+    provider = "azure-openai" if not local_only and external_provider_configured() else "local"
     ai_unavailable = False
 
     # Classify each logical section individually
@@ -1145,6 +1220,7 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
         "excerpts": sources,
         "sections": sections,
         "provider": provider,
+        "ai_content_status": "human-review-required" if suspicious else "eligible",
         "ai_unavailable": ai_unavailable,
         "retryable": ai_unavailable,
     }
@@ -1301,7 +1377,7 @@ def process_document(
     }
     from app.security.privacy_model import invoke_private
 
-    final_state = invoke_private(intake_workflow_graph, initial_state)
+    final_state = invoke_private(intake_workflow_graph, initial_state, graph_state=IntakeWorkflowState)
 
     pages = final_state.get("pages", {})
     all_pages = [{"page": p, "text": txt[:6000]} for p, txt in sorted(pages.items()) if txt]
@@ -1318,6 +1394,7 @@ def process_document(
         "quality": final_state.get("quality", {}),
         "sourceHash": final_state.get("sha256_hash", ""),
         "provider": final_state.get("provider", "local"),
+        "aiContentStatus": final_state.get("ai_content_status", "eligible"),
     }
     if final_state.get("ai_unavailable"):
         ret["aiUnavailable"] = True

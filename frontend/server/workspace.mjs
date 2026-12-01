@@ -5,14 +5,6 @@ import { preparePracticeWorkflow, refreshPracticeSlots } from './practiceWorkflo
 import * as workflow from '../src/services/workflowService.ts';
 
 const actions = {
-  reviewContention: workflow.reviewContention,
-  recordOutreach: workflow.recordOutreach,
-  holdAppointment: workflow.holdAppointment,
-  confirmAppointment: workflow.confirmAppointment,
-  setSchedulingDistanceLimit: workflow.setSchedulingDistanceLimit,
-  recordAppointmentLogistics: workflow.recordAppointmentLogistics,
-  rescheduleAppointment: workflow.rescheduleAppointment,
-  cancelAppointment: workflow.cancelAppointment,
   saveDBQDraft: workflow.saveDBQDraft,
   validateDBQ: workflow.validateDBQ,
   reviewDiagnostic: workflow.reviewDiagnostic,
@@ -51,7 +43,6 @@ if (process.argv[2] === '--seed') {
   process.stdin.setEncoding('utf8');
   for await (const chunk of process.stdin) input += chunk;
   const payload = JSON.parse(input);
-  if (payload.state) refreshPracticeSlots(payload.state);
   if (process.argv[2] === '--bootstrap') {
     let state = payload;
     for (const esr of Object.values(payload.esrsById)) {
@@ -64,6 +55,7 @@ if (process.argv[2] === '--seed') {
   } else if (payload.action === '$prepare-practice') {
     process.stdout.write(JSON.stringify(preparePracticeWorkflow(payload.state, payload.targets)));
   } else if (payload.action === '$stage-view') {
+    refreshPracticeSlots(payload.state);
     const item = Object.hasOwn(payload.state.workItemsById, payload.args[0]) ? payload.state.workItemsById[payload.args[0]] : undefined;
     try {
       if (!item || ['completed', 'cancelled'].includes(item.status) || !Object.hasOwn(stageViews, item.stage)) {
@@ -79,7 +71,7 @@ if (process.argv[2] === '--seed') {
   }
 }
 
-function applyCommand({ action, args, state, actorId }) {
+function applyCommand({ action, args, state, actorId, targetEsrs }) {
   if (!Object.hasOwn(actions, action)) throw new Error('Unknown workspace action.');
   try {
     const supplied = args.map(arg => arg === null ? undefined : arg);
@@ -103,25 +95,21 @@ function applyCommand({ action, args, state, actorId }) {
       }
     }
     const next = refreshWorkItems({ ...changed, revision: state.revision + 1, updatedAt: now }, now);
+    const affectedEsrs = new Set(targetEsrs);
+    if (action === 'createLinkedReworkESR') affectedEsrs.add(value.reworkEsrId);
+    const affected = work => affectedEsrs.has(work.esrId) && (
+      action !== 'approveQAReview' || ['Clinical Evaluation', 'Internal QA', 'VA Delivery & Review'].includes(work.stage)
+    );
+    next.workItemsById = {
+      ...Object.fromEntries(Object.entries(state.workItemsById).filter(([, work]) => !affected(work))),
+      ...Object.fromEntries(Object.entries(next.workItemsById).filter(([, work]) => affected(work))),
+    };
     if (action === 'approveQAReview') {
       const review = next.qaReviewsById[supplied[0]];
-      // This command changes report and package work only. Earlier stage queues
-      // are maintained by FastAPI, including requirement rows for held slots.
-      const affected = work => work.esrId === review.esrId &&
-        ['Clinical Evaluation', 'Internal QA', 'VA Delivery & Review'].includes(work.stage);
-      next.workItemsById = {
-        ...Object.fromEntries(Object.entries(state.workItemsById).filter(([, work]) => !affected(work))),
-        ...Object.fromEntries(Object.entries(next.workItemsById).filter(([, work]) => affected(work))),
-      };
       const pack = Object.values(next.resultsPackagesById).find(item =>
         item.esrId === review.esrId && item.preparationStatus !== 'closed' && item.validationStatus !== 'blocked');
       value.packageReady = Boolean(pack);
       value.entityId = pack?.id;
-    }
-    if (action === 'confirmAppointment') {
-      const examId = next.appointmentsById[supplied[0]].examinationId;
-      value.entityId = Object.values(next.workItemsById).find(item =>
-        item.stage === 'Clinical Evaluation' && next.dbqsById[item.entityId]?.examinationId === examId)?.entityId;
     }
     if (action === 'completeClinicalReview') {
       value.entityId = Object.values(next.qaReviewsById).find(item => item.dbqId === supplied[0])?.id;

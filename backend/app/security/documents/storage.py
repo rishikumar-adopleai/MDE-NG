@@ -24,12 +24,13 @@ class InspectedDocument:
     content: bytes
     extension: str
     scan: ScanResult
+    synthetic_only: bool = False
 
 
 def inspect_original(filename, content, declared=None, *, synthetic, **policy) -> InspectedDocument:
     filename = safe_filename(filename)
     extension, result = inspect_document(filename, content, declared, synthetic=synthetic, **policy)
-    return InspectedDocument(filename, content, extension, result)
+    return InspectedDocument(filename, content, extension, result, synthetic_only=synthetic)
 
 
 def store_original(
@@ -49,6 +50,7 @@ def store_original(
     ))
     return {
         "status": document.scan.status, "policyVersion": POLICY_VERSION, "originalId": document_id,
+        "syntheticOnly": document.synthetic_only,
         **({"resourceId": resource_id} if resource_id else {}),
         **({"previousOriginalId": previous_id} if previous_id else {}),
     }
@@ -77,6 +79,8 @@ def verified_original(
         settings.app_env == "dev" and settings.document_scanner == "synthetic"
         and not disclosure and original.scan_status == ScanStatus.SYNTHETIC
     )
+    if disclosure and doc is not None and (doc.get("security") or {}).get("syntheticOnly"):
+        reject("document_unapproved", "Test evidence remains local to this workspace.", 409)
     if require_approval and (
         original.policy_version != POLICY_VERSION
         or (original.scan_status != ScanStatus.CLEAN and not synthetic)
@@ -117,6 +121,8 @@ def require_case_evidence(
         owner = (doc or {}).get("esrId")
         if not doc or (owner != esr_id and owner not in linked_owners):
             reject("document_relationship", "An evidence reference is unavailable for this case.", 409)
+        if disclosure and doc.get("aiContentStatus") == "human-review-required":
+            reject("ai_suspicious_evidence", "Document text requires staff review before model processing.", 409)
         if (
             not doc.get("security") and not disclosure and legacy_synthetic_allowed()
             and not db.scalar(select(DocumentOriginal.document_id).where(
@@ -136,6 +142,8 @@ def require_case_evidence(
                 continue
             attachment = item.get("uploadedDbqDocument") or item.get("uploadedDocument")
             if attachment:
+                if disclosure and attachment.get("syntheticOnly"):
+                    reject("document_unapproved", "Test evidence remains local to this workspace.", 409)
                 original_id = attachment.get("originalId")
                 if not original_id and not disclosure and legacy_synthetic_allowed():
                     continue
@@ -217,5 +225,8 @@ def restrict_evidence_projection(db: Session, projected: dict) -> None:
                 if item.get("esrId") in blocked_cases:
                     for field in fields:
                         item.pop(field, None)
-
-
+        if "qaFindingsById" in projected:
+            projected["qaFindingsById"] = {
+                finding_id: finding for finding_id, finding in projected["qaFindingsById"].items()
+                if finding.get("esrId") not in blocked_cases or finding.get("origin") != "ai-audit"
+            }

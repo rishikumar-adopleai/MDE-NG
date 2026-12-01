@@ -25,7 +25,7 @@ export function StageAIReview({ stage, entityId }: { stage: StageKey; entityId: 
   const citationPanel = useId();
   const sourceHeading = useRef<HTMLHeadingElement>(null);
   const sourceButton = useRef<HTMLButtonElement>(null);
-  const configured = runtime?.aiEnabled;
+  const configured = runtime?.stageReviewEnabled ?? runtime?.aiEnabled;
   const copy = stageReviewCopy[stage];
   const selectedSource = review?.sources.find(source => source.id === sourceId);
 
@@ -71,9 +71,10 @@ export function StageAIReview({ stage, entityId }: { stage: StageKey; entityId: 
       <ChevronRight size={16} aria-hidden="true" />
     </summary>
     <div className="stage-ai-content">
-      {!configured && <p>AI review is unavailable in this workspace.</p>}
+      {!configured && <p>Review is disabled in this workspace.</p>}
       {error && <p className="stage-ai-error" role="alert">{error}</p>}
       {review && <section className="stage-ai-result" aria-label="AI review result">
+        {review.mode === 'deterministic-only' && <p className="stage-muted">Local workflow checks</p>}
         <div className="stage-ai-result-main">
           <p className="stage-ai-overview" role="status">{formatWorkspaceCopy(review.overview.text)}</p>
           {configured && <button type="button" className="intake-secondary stage-ai-refresh" disabled={pending}

@@ -34,6 +34,11 @@ class Settings(BaseSettings):
     app_env: Literal["dev", "prod"] = "dev"
     database_url: str = ""
     intake_provider: Literal["local", "azure-openai"] = "local"
+    ai_enabled: bool = True
+    ai_external_models_enabled: bool = True
+    ai_execution_timeout_seconds: int = Field(180, ge=1, le=180)
+    ai_max_model_calls: int = Field(24, ge=1, le=24)
+    ai_max_concurrent: int = Field(4, ge=1, le=16)
     document_scanner: Literal["disabled", "synthetic", "clamd"] = "disabled"
     document_legacy_synthetic: bool = False
     document_clamd_socket: Path | None = None

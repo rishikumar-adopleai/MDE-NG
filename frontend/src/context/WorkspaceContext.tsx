@@ -42,7 +42,6 @@ type WorkspaceContextValue = {
   setSchedulingDistanceLimit: (miles: number) => Promise<CommandResult>;
   verifyVeteranLocation: (esrId: EntityId, location: { city?: string; stateCode?: string; postalCode?: string }) => Promise<CommandResult>;
   recordAppointmentLogistics: (id: EntityId, input: Omit<AppointmentLogistics, 'travelDistanceMiles' | 'travelLimitMiles' | 'recordedAt'>) => Promise<CommandResult>;
-  rescheduleAppointment: (id: EntityId, slot: { startsAt: string; endsAt: string; facilityId: string; modality: Modality }, coordinationReference?: string) => Promise<CommandResult>;
   cancelAppointment: (id: EntityId, reason: string) => Promise<CommandResult>;
   saveDBQDraft: (id: EntityId, values: FieldValues) => Promise<CommandResult>;
   validateDBQ: (id: EntityId) => Promise<CommandResult>;
@@ -212,29 +211,21 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const run = useCallback((action: string, args: unknown[], message: string): Promise<CommandResult> => {
     const version = sessionVersion.current;
+    const revision = stateRef.current?.revision;
     inFlightCommandsRef.current += 1;
     const operation = queueRef.current.then(async (): Promise<CommandResult> => {
-      const current = stateRef.current;
-      if (!current || version !== sessionVersion.current) return { ok: false, message: 'Open the workspace before making changes.' };
       try {
-        const result = await sendWorkspaceCommand(action, args, current.revision);
+        if (revision === undefined || version !== sessionVersion.current) {
+          return { ok: false, message: 'Open the workspace before making changes.' };
+        }
+        const result = await sendWorkspaceCommand(action, args, revision);
+        if (version !== sessionVersion.current) return { ok: false, message: 'Sign in to continue.' };
         acceptState(result.state, version);
         return { ok: true, message, value: result.value };
       } catch (error) {
+        if (version !== sessionVersion.current) return { ok: false, message: 'Sign in to continue.' };
         if (error instanceof WorkspaceApiError && error.status === 409) {
-          try {
-            const fresh = await loadWorkspace();
-            if (version !== sessionVersion.current) return { ok: false, message: 'Sign in to continue.' };
-            acceptState(fresh, version);
-            const retried = await sendWorkspaceCommand(action, args, fresh.revision);
-            acceptState(retried.state, version);
-            return { ok: true, message, value: retried.value };
-          } catch (retryError) {
-            if (retryError instanceof WorkspaceApiError && retryError.status === 409) {
-              await loadWorkspace().then(incoming => acceptState(incoming, version)).catch(() => {});
-            }
-            return { ok: false, message: retryError instanceof Error ? retryError.message : 'The action could not be saved.' };
-          }
+          await loadWorkspace().then(incoming => acceptState(incoming, version)).catch(() => {});
         }
         return { ok: false, message: error instanceof Error ? error.message : 'The action could not be saved.' };
       } finally {
@@ -428,7 +419,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setSchedulingDistanceLimit: (miles) => run('setSchedulingDistanceLimit', [miles], 'Travel limit saved.'),
       verifyVeteranLocation: (esrId, location) => run('verifyVeteranLocation', [esrId, location], 'Veteran scheduling location verified.'),
       recordAppointmentLogistics: (id, input) => run('recordAppointmentLogistics', [id, input], 'Logistics details recorded.'),
-      rescheduleAppointment: (id, slot, coordinationReference) => run('rescheduleAppointment', [id, slot, coordinationReference], 'Appointment rescheduled after eligibility and conflict checks.'),
       cancelAppointment: (id, reason) => run('cancelAppointment', [id, reason], 'Appointment cancellation recorded.'),
       saveDBQDraft: (id, values) => run('saveDBQDraft', [id, values], 'Draft saved to the workspace.'),
       validateDBQ: (id) => run('validateDBQ', [id], 'DBQ validation completed.'),

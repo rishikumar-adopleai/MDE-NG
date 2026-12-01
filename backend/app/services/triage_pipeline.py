@@ -10,7 +10,7 @@ from typing import Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from app.core.config import settings
+from app.security.ai.runtime import external_enabled
 from app.services.agent_prompts import STAGE2_TRIAGE_REPAIR_PROMPT, STAGE2_TRIAGE_SUMMARIZER_PROMPT
 from app.services.clinical_nlp import (
     extract_facts_for_document,
@@ -582,7 +582,7 @@ def run_guarded_triage_llm(
         "validationDiagnostics": [],
         "recoveredSections": [],
     }
-    if settings.intake_provider != "azure-openai":
+    if not external_enabled():
         return None, "local", False, audit
 
     batches, valid_citations = _build_llm_batches(contentions, packets, relationship_map or [])
@@ -799,12 +799,12 @@ def run_triage_pipeline_for_state(state: dict, esr_id: str, *, allow_llm: bool =
     documents = [
         state["evidenceDocumentsById"][doc_id]
         for doc_id in esr.get("evidenceDocumentIds", [])
-        if doc_id in state.get("evidenceDocumentsById", {})
+        if (state.get("evidenceDocumentsById", {}).get(doc_id) or {}).get("esrId") == esr_id
     ]
     contentions = [
         state["contentionsById"][cid]
         for cid in esr.get("contentionIds", [])
-        if cid in state.get("contentionsById", {})
+        if (state.get("contentionsById", {}).get(cid) or {}).get("esrId") == esr_id
     ]
     digest = compute_triage_digest(esr, documents, contentions)
 
@@ -825,7 +825,7 @@ def run_triage_pipeline_for_state(state: dict, esr_id: str, *, allow_llm: bool =
         "contentions": contentions,
         "allow_llm": allow_llm,
         "document_fact_cache": (existing or {}).get("documentFactCache") or {},
-    })
+    }, graph_state=TriageGraphState)
 
     # Update clinicalFactsById cleanly (replace old facts for this ESR so exclusions stay accurate)
     facts_store = state.setdefault("clinicalFactsById", {})

@@ -11,6 +11,8 @@ export type WorkspaceRuntime = {
   authRequired: boolean;
   simulationEnabled: boolean;
   aiEnabled: boolean;
+  intakeDocumentReviewEnabled?: boolean;
+  stageReviewEnabled?: boolean;
   authRegistrationEnabled?: boolean;
   authPasswordMinLength?: number;
   authPasswordMaxLength?: number;
@@ -206,7 +208,7 @@ export function generateStageReview(stage: StageKey, entityId: string, signal?: 
     method: 'POST',
     signal,
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ stage, entityId }),
+    body: JSON.stringify({ stage, entityId, allowLocal: true }),
   }, 120000);
 }
 
