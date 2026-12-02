@@ -277,14 +277,22 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
             now = timestamp()
             mismatch = result.get("quality", {}).get("claimantMatch") == "mismatch"
             suspicious = result.get("aiContentStatus") == "human-review-required"
-            needs_review = bool(result.get("error") or result.get("unreadablePages") or mismatch or suspicious)
+            low_conf = bool(result.get("lowConfidenceFallback"))
+            reason_codes = list(dict.fromkeys(result.get("reasonCodes") or []))
+            if result.get("unreadablePages") and "OCR_TEXT_EMPTY" not in reason_codes:
+                reason_codes.append("OCR_TEXT_EMPTY")
+            needs_review = bool(result.get("error") or result.get("unreadablePages") or mismatch or suspicious or low_conf)
             facts = {
                 "provider": result.get("provider", settings.intake_provider), "status": "needs-review" if needs_review else "indexed",
                 "finishedAt": now,
             }
-            for key in ("summary", "error", "retryable", "aiUnavailable"):
+            for key in ("summary", "error", "retryable", "aiUnavailable", "reasonCodes", "lowConfidenceFallback", "classificationSource"):
                 if key in result:
                     facts[key] = result[key]
+            classification_source = result.get("classificationSource") or ("deterministic_fallback" if result.get("provider") in (None, "", "local", "none") else "primary_llm")
+            facts["classificationSource"] = classification_source
+            if reason_codes:
+                facts["reasonCodes"] = reason_codes
             pages = result.get("excerpts", [])
             facts["sources"] = pages
             if result.get("allPages"):
@@ -295,6 +303,7 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
                 for page in pages for key in doc["contentionIds"]
             ]
             touch(doc, now, processing=facts, category=result.get("category", "other"),
+                  classificationSource=classification_source,
                   aiContentStatus=result.get("aiContentStatus", "eligible"),
                   pageCount=result.get("pageCount", 0), classifiedPageCount=result.get("readablePages", 0),
                   unreadablePageCount=result.get("unreadablePages", 0), syntheticExcerpts=excerpts,
@@ -304,13 +313,21 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
             issue_id = f"issue-{document_id}-processing"
             issues = state["intakeExceptionsById"]
             if needs_review:
+                unreadable_msg = result.get("error") or f"{doc['unreadablePageCount']} page(s) have no readable text layer."
+                detail_msg = (
+                    "Document text requires staff review before model processing." if suspicious else
+                    "Claimant identity mismatch flagged in document text." if mismatch else
+                    f"OCR_TEXT_EMPTY: {unreadable_msg}" if (result.get("unreadablePages") or "OCR_TEXT_EMPTY" in reason_codes) else
+                    "LOW_CONFIDENCE_FALLBACK: Header and form rules could not determine the category; staff verification or reclassification is required." if low_conf else
+                    unreadable_msg
+                )
                 issues[issue_id] = {
                     **record(issue_id, now), "esrId": esr["id"], "documentId": document_id,
                     "title": "Document requires staff review", "status": "open", "sourceReference": doc["sourceReference"],
-                    "kind": "metadata-incomplete" if mismatch else "unreadable-pages" if doc["unreadablePageCount"] else "metadata-incomplete",
-                    "detail": ("Document text requires staff review before model processing." if suspicious else
-                               "Claimant identity mismatch flagged in document text." if mismatch else
-                               result.get("error") or f"{doc['unreadablePageCount']} page(s) have no readable text layer."),
+                    "kind": "metadata-incomplete" if (mismatch or low_conf) else "unreadable-pages" if doc["unreadablePageCount"] else "metadata-incomplete",
+                    "reasonCodes": reason_codes,
+                    **({"reasonCode": reason_codes[0]} if reason_codes else {}),
+                    "detail": detail_msg,
                 }
             elif issue_id in issues:
                 touch(issues[issue_id], now, status="resolved", resolution="Document successfully reprocessed.")
@@ -862,17 +879,36 @@ def apply_intake_command(state: dict, action: str, args: list, actor: str) -> di
             section = next((item for item in sections if item.get("sectionId") == section_id), None)
             if section is None:
                 raise PublicError(404, "Document section not found.")
-            section.update(category=new_category, userReclassified=True, status="indexed", actionRequired=False, issues=[])
+            section.update(
+                category=new_category,
+                userReclassified=True,
+                classificationSource="staff_verified",
+                status="indexed",
+                actionRequired=False,
+                issues=[],
+                lowConfidenceFallback=False,
+            )
             if len(sections) == 1:
                 doc["category"] = new_category
+                doc["classificationSource"] = "staff_verified"
+                if isinstance(doc.get("processing"), dict):
+                    doc["processing"]["classificationSource"] = "staff_verified"
             touch(doc, now, userReclassified=True)
             for k, issue in list(state["intakeExceptionsById"].items()):
                 if issue.get("documentId") == doc_id and section_id in k and issue["status"] == "open":
                     touch(issue, now, status="resolved", resolution=f"Category confirmed as {new_category} by staff.")
         else:
             if len(sections) == 1:
-                sections[0].update(category=new_category, userReclassified=True)
-            touch(doc, now, category=new_category, userReclassified=True, classificationStatus="indexed")
+                sections[0].update(
+                    category=new_category,
+                    userReclassified=True,
+                    classificationSource="staff_verified",
+                    lowConfidenceFallback=False,
+                )
+            if isinstance(doc.get("processing"), dict):
+                doc["processing"]["classificationSource"] = "staff_verified"
+                doc["processing"]["lowConfidenceFallback"] = False
+            touch(doc, now, category=new_category, userReclassified=True, classificationSource="staff_verified", classificationStatus="indexed")
             issue_id = f"issue-{doc_id}-processing"
             if issue_id in state["intakeExceptionsById"]:
                 touch(state["intakeExceptionsById"][issue_id], now, status="resolved", resolution=f"Category manually confirmed as {new_category} by staff.")

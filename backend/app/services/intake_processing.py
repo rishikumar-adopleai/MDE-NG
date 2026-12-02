@@ -319,14 +319,168 @@ def source_sample(pages: dict[int, str]) -> list[dict]:
     return sample
 
 
+_HEADER_FORM_RULES: list[tuple[str, re.Pattern[str]]] = [
+    ("claims-and-applications", re.compile(r"\b(?:va\s+form\s+21-526(?:ez)?|21-526(?:ez)?|va\s+form\s+20-099[56]|20-099[56]|10182|application\s+for\s+disability\s+compensation|supplemental\s+claim|higher-level\s+review)\b", re.I)),
+    ("lay-witness", re.compile(r"\b(?:va\s+form\s+21-4138|21-4138|va\s+form\s+21-10210|21-10210|statement\s+in\s+support\s+of\s+claim|lay/witness\s+statement|buddy\s+statement|witness\s+statement)\b", re.I)),
+    ("authorization-consent", re.compile(r"\b(?:va\s+form\s+21-4142(?:a)?|21-4142(?:a)?|authorization\s+to\s+disclose\s+information|release\s+of\s+medical\s+records)\b", re.I)),
+    ("representation", re.compile(r"\b(?:va\s+form\s+21-22(?:a)?|21-22(?:a)?|appointment\s+of\s+veterans\s+service\s+organization)\b", re.I)),
+    ("service-treatment", re.compile(r"\b(?:sf[\s_-]?600|standard\s+form\s+600|service\s+treatment\s+record|chronological\s+record\s+of\s+medical\s+care|service\s+clinic\s+visit)\b", re.I)),
+    ("military-personnel", re.compile(r"\b(?:dd[\s-]?(?:form\s+)?214|ngb[\s-]?22|certificate\s+of\s+release\s+or\s+discharge)\b", re.I)),
+    ("health-assessments", re.compile(r"\b(?:separation\s+health\s+assessment|sha\s+part\s+[ab]|dd[\s-]?(?:form\s+)?280[78]|periodic\s+health\s+assessment)\b", re.I)),
+    ("prior-examination", re.compile(r"\b(?:disability\s+benefits\s+questionnaire|dbq|c&p\s+(?:exam|disability\s+examination)|compensation\s+and\s+pension)\b", re.I)),
+    ("examination-requests", re.compile(r"\b(?:exam(?:ination)?\s+scheduling\s+request|esr\s+intake\s+cover|schedulingrequestuniqueidentifier|attachment\s+f)\b", re.I)),
+    ("hospital-surgical", re.compile(r"\b(?:discharge\s+summary|operative\s+report|inpatient\s+admission|surgical\s+procedure\s+note)\b", re.I)),
+    ("laboratory", re.compile(r"\b(?:laboratory\s+report|lab\s+report|complete\s+blood\s+count|cbc\s+panel|metabolic\s+panel|urinalysis\s+report|pathology\s+report)\b", re.I)),
+    ("imaging", re.compile(r"\b(?:diagnostic\s+imaging\s+report|radiology\s+report|imaging\s+report|mri\s+report|ct\s+report|x-ray\s+report|ultrasound\s+report)\b", re.I)),
+    ("diagnostic-tests", re.compile(r"\b(?:audiology\s+evaluation|audiogram|audiometric\s+evaluation|pulmonary\s+function\s+test|echocardiogram|electrocardiogram|nerve\s+conduction\s+study)\b", re.I)),
+    ("va-medical-records", re.compile(r"\b(?:va\s+outpatient\s+(?:visit|clinic|note)|vamc|veterans\s+health\s+administration|cprs\s+progress\s+note|scanned\s+clinic\s+note)\b", re.I)),
+    ("private-medical-records", re.compile(r"\b(?:private\s+clinic\s+consultation|private\s+medical\s+record|community\s+care\s+consultation|attending\s+physician\s+consultation)\b", re.I)),
+    ("medication-prescription", re.compile(r"\b(?:medication\s+history|pharmacy\s+record|active\s+medications|dispensed\s+medication\s+list)\b", re.I)),
+    ("medical-opinions", re.compile(r"\b(?:independent\s+medical\s+opinion|nexus\s+letter|medical\s+opinion\s+report)\b", re.I)),
+    ("insurance-financial", re.compile(r"\b(?:explanation\s+of\s+benefits|cms[\s_-]?eob|this\s+is\s+not\s+a\s+bill)\b", re.I)),
+]
+_ADMIN_OTHER_HEADER_RE = re.compile(
+    r"\b(?:miscellaneous|administrative\s+(?:record|notice|correspondence)|general\s+correspondence|fax\s+cover\s+sheet|cover\s+letter)\b",
+    re.I,
+)
+_STRUCTURAL_LAB_TABLE_RE = re.compile(
+    r"(?:test\s+(?:name|component).*?result.*?(?:unit|ref(?:erence)?\s*range)|"
+    r"(?:\b[A-Za-z][A-Za-z0-9\s/-]{2,24}\s*[:|]\s*\d+(?:\.\d+)?\s*(?:g/dL|mg/dL|mmol/L|K/uL|M/uL|U/L|mEq/L|%|pg|fL)\b))",
+    re.I,
+)
+_HEADER_DATE_RE = re.compile(
+    r"(?:(?:date(?:\s+of\s+(?:service|visit|exam|collection|discharge|report))?|dos|service\s+date|visit\s+date|exam\s+date)\s*[:=#]?\s*"
+    r"(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4}|[A-Z][a-z]{2,8}\s+\d{1,2},\s+\d{4}))"
+    r"|\b(\d{4}-\d{2}-\d{2})\b",
+    re.I,
+)
+_ICD10_RE = re.compile(r"\b(?:ICD[-\s]?10(?:-CM)?\s*[:#]?\s*)?([A-TV-Z][0-9][0-9AB]\.[0-9A-TV-Z]{1,4})\b")
+_CPT_RE = re.compile(r"\bCPT\s*[:#]?\s*(\d{5})\b", re.I)
+
+
+def _top_header_text(sample: list[dict]) -> str:
+    """Extract top-of-page header lines (first 8 non-empty lines / 450 chars per page)."""
+    chunks = []
+    for page in sample:
+        raw = str(page.get("text") or "")
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()][:8]
+        header_block = " ".join(lines)[:450]
+        if header_block:
+            chunks.append(header_block)
+    return " ".join(chunks)
+
+
+def _classify_header_and_forms(sample: list[dict]) -> tuple[str, bool, bool]:
+    """
+    Tier 2 classification using top-of-page headers, official VA form numbers, and lab tables.
+    Returns (category, low_confidence_fallback, administrative_other).
+    """
+    header_text = _top_header_text(sample)
+    if not header_text.strip():
+        return "other", True, False
+
+    for category, rx in _HEADER_FORM_RULES:
+        if rx.search(header_text):
+            return category, False, False
+
+    full_text = " ".join(str(p.get("text") or "")[:1800] for p in sample)
+    # Check structural lab table patterns across the sample (without arbitrary prose keywords)
+    lab_table_hits = len(_STRUCTURAL_LAB_TABLE_RE.findall(full_text))
+    if lab_table_hits >= 2 or (
+        re.search(r"\b(?:test|analyte)\b.*\bresult\b.*\b(?:reference|range|unit)\b", full_text, re.I)
+    ):
+        return "laboratory", False, False
+
+    if _ADMIN_OTHER_HEADER_RE.search(header_text):
+        return "other", False, True
+
+    return "other", True, False
+
+
+def build_fallback_fact_card(
+    title: str,
+    pages: dict[int, str],
+    sections: list[dict],
+    lab_panels: list[dict],
+    citation_pages: list[int],
+) -> str:
+    """Build a structured deterministic fact card (no fake prose) when AI is unavailable."""
+    combined = "\n".join(str(pages.get(p) or "") for p in sorted(pages.keys()))
+    if not combined.strip():
+        return "Form/Title: Unreadable or empty document · OCR_TEXT_EMPTY"
+
+    # 1. Form / Title
+    form_match = re.search(
+        r"\b(?:VA\s+Form\s+[0-9]{2}-[0-9A-Za-z]+|DD\s+(?:Form\s+)?(?:214|2807|2808)|SF[\s-]?600|DBQ(?:\s+[A-Za-z &/-]{3,36})?)\b",
+        combined[:2500],
+        re.I,
+    )
+    form_title = form_match.group(0).strip() if form_match else (title or "Clinical Record")
+
+    # 2. Service Date(s)
+    dates: list[str] = []
+    for m in _HEADER_DATE_RE.finditer(combined[:4000]):
+        val = (m.group(1) or m.group(2) or "").strip()
+        if val and val not in dates:
+            dates.append(val)
+        if len(dates) >= 3:
+            break
+
+    # 3. ICD-10 / CPT codes
+    codes: list[str] = []
+    for m in _ICD10_RE.finditer(combined[:6000]):
+        c = f"ICD-10 {m.group(1)}"
+        if c not in codes:
+            codes.append(c)
+        if len(codes) >= 4:
+            break
+    for m in _CPT_RE.finditer(combined[:6000]):
+        c = f"CPT {m.group(1)}"
+        if c not in codes:
+            codes.append(c)
+        if len(codes) >= 6:
+            break
+
+    # 4. Abnormal Lab Flags
+    abnormal_labs: list[str] = []
+    for panel in lab_panels or []:
+        for row in panel.get("results", []):
+            status = str(row.get("status") or "").lower()
+            if status in {"abnormal", "critical", "high", "low"}:
+                name = row.get("name") or row.get("test") or "Lab"
+                val = row.get("value") or ""
+                abnormal_labs.append(f"{name} {val} ({status})".strip())
+            if len(abnormal_labs) >= 4:
+                break
+
+    # 5. Page Citations
+    sorted_p = sorted(pages.keys())
+    if sorted_p:
+        page_label = f"p. {sorted_p[0]}" if len(sorted_p) == 1 else f"pp. {sorted_p[0]}–{sorted_p[-1]}"
+    elif citation_pages:
+        page_label = f"pp. {', '.join(str(p) for p in citation_pages[:4])}"
+    else:
+        page_label = "p. 1"
+
+    parts = [f"Form/Title: {form_title}"]
+    parts.append(f"Service Date(s): {', '.join(dates)}" if dates else "Service Date(s): Not stated")
+    parts.append(f"Codes: {', '.join(codes)}" if codes else "Codes: None detected")
+    parts.append(f"Abnormal Labs: {', '.join(abnormal_labs)}" if abnormal_labs else "Abnormal Labs: None")
+    parts.append(f"Pages: {page_label}")
+    return " · ".join(parts)
+
+
 def local_suggest(sample: list[dict]) -> ReviewSuggestion:
-    source = " ".join(page["text"].lower() for page in sample)
-    category = max(KEYWORDS, key=lambda category: sum(term in source for term in KEYWORDS[category]))
-    if not any(term in source for term in KEYWORDS[category]):
-        category = "other"
-    first_text = sample[0]["text"][:320] if sample else "No excerpt available."
+    category, _, _ = _classify_header_and_forms(sample)
+    pages_dict = {int(p.get("page", idx + 1)): str(p.get("text") or "") for idx, p in enumerate(sample)}
+    title = ""
+    if sample:
+        first_lines = [ln.strip() for ln in str(sample[0].get("text") or "").splitlines() if ln.strip()]
+        title = first_lines[0][:80] if first_lines else ""
+    summary = build_fallback_fact_card(title, pages_dict, [], [], [p["page"] for p in sample[:3]])
     return ReviewSuggestion(
-        category=category, summary=first_text,
+        category=category,
+        summary=summary,
         citation_pages=[page["page"] for page in sample[:3]] if sample else [1],
     )
 
@@ -828,7 +982,13 @@ STANDALONE_DOCUMENT_HEADERS = (
 )
 
 
-def detect_sections(pages: dict[int, str], filename: str = "", expected_claimant: str | None = None) -> list[dict]:
+def detect_sections(
+    pages: dict[int, str],
+    filename: str = "",
+    expected_claimant: str | None = None,
+    *,
+    conservative_offline: bool = False,
+) -> list[dict]:
     """
     Identify individual clinical reports / documents inside uploaded files.
     Continuous multi-page forms (DBQs, 21-526EZ, SHA, SF-600, etc.) are preserved
@@ -847,7 +1007,8 @@ def detect_sections(pages: dict[int, str], filename: str = "", expected_claimant
     fn_lower = filename.lower()
     overall_cat = classify_page_text(full_sample, filename)
 
-    is_continuous_form = any(k in fn_lower or k in full_sample for k in (
+    first_page_sample = pages.get(min_page, "")[:2000].lower()
+    is_continuous_form = any(k in fn_lower or k in first_page_sample for k in (
         "526ez", "21-526", "21-10210", "21-22", "21-4142", "sha part a",
         "separation health assessment", "knee and lower leg", "skin diseases",
         "sf_600", "sf-600", "sf 600", "explanation of benefits", "cms_eob"
@@ -860,9 +1021,20 @@ def detect_sections(pages: dict[int, str], filename: str = "", expected_claimant
         r"BEGIN\s+NEW\s+DOCUMENT",
         re.IGNORECASE
     )
+    PAGE_ONE_RESET_RE = re.compile(r"\bpage\s+1\s+of\s+\d+\b", re.IGNORECASE)
+    FORM_HEADER_ID_RE = re.compile(
+        r"\b(?:va\s+form\s+[0-9]{2}-[0-9a-z]+|dd\s+(?:form\s+)?(?:214|2807|2808)|sf[\s-]?600|standard\s+form\s+600)\b",
+        re.IGNORECASE,
+    )
+    LETTERHEAD_RESET_RE = re.compile(
+        r"(?:department\s+of\s+veterans\s+affairs|medical\s+center|outpatient\s+clinic|community\s+clinic|hospital|radiology|laboratory)",
+        re.IGNORECASE,
+    )
 
     was_unreadable = len(clean(pages[min_page])) < 10
     current_cat = overall_cat
+    first_form_m = FORM_HEADER_ID_RE.search(pages.get(min_page, "")[:450])
+    current_form_id = first_form_m.group(0).lower() if first_form_m else ""
 
     for p in sorted_pages[1:]:
         text = pages.get(p, "").strip()
@@ -871,6 +1043,7 @@ def detect_sections(pages: dict[int, str], filename: str = "", expected_claimant
         lines = [line.strip() for line in text.split("\n") if line.strip() and not any(b in line.lower() for b in ("synthetic", "ocr", "page "))]
         first_line = lines[0] if lines else ""
         first_line_lower = first_line.lower()
+        top_lines_text = " ".join([ln.strip() for ln in text.splitlines() if ln.strip()][:6])[:450]
 
         if BOUNDARY_MARKERS.search(text):
             boundaries.append(p)
@@ -889,6 +1062,19 @@ def detect_sections(pages: dict[int, str], filename: str = "", expected_claimant
 
         has_standalone_header = any(h in first_line_lower or (len(lines) > 1 and h in lines[1].lower()) for h in STANDALONE_DOCUMENT_HEADERS)
         page_cat = classify_page_text(text, filename)
+
+        if conservative_offline:
+            page_one_reset = bool(PAGE_ONE_RESET_RE.search(top_lines_text))
+            form_m = FORM_HEADER_ID_RE.search(top_lines_text)
+            next_form_id = form_m.group(0).lower() if form_m else ""
+            new_form_reset = bool(next_form_id and next_form_id != current_form_id)
+            letterhead_reset = bool(LETTERHEAD_RESET_RE.search(first_line_lower) and page_cat != "other" and page_cat != current_cat)
+            if has_standalone_header or page_one_reset or new_form_reset or letterhead_reset:
+                boundaries.append(p)
+                current_cat = page_cat
+                if next_form_id:
+                    current_form_id = next_form_id
+            continue
 
         if has_standalone_header:
             boundaries.append(p)
@@ -1025,6 +1211,92 @@ def extract_structured_lab_data(text: str, category: str, filename: str) -> list
 CLASSIFICATION_PROMPT = PromptTemplate.from_template(STAGE1_LANGCHAIN_CLASSIFICATION_TEMPLATE)
 
 
+def _resolve_ai_classification_source() -> str:
+    """Determine whether Primary AI or Secondary AI produced the last completion."""
+    audit = _global_model_router.get_last_audit() or {}
+    if audit.get("failoverTriggered") or audit.get("circuitState") == "secondary-only":
+        return "secondary_llm"
+    sec_model = (settings.secondary_llm_model or "").strip()
+    if sec_model and audit.get("provider") == sec_model and not _global_model_router._has_azure():
+        return "secondary_llm"
+    return "primary_llm"
+
+
+def retry_ai_summaries_for_document(doc: dict, pages: dict[int, str]) -> dict:
+    """
+    Non-destructive Retry AI Summary: fills missing AI summaries on existing sections
+    without re-splitting boundaries, altering page ranges, or overwriting staff_verified categories.
+    """
+    sections = [dict(s) for s in (doc.get("sections") or [])]
+    if not sections and pages:
+        sorted_p = sorted(pages.keys())
+        sections = [{
+            "sectionId": "sec-1",
+            "title": doc.get("title") or "Clinical Document",
+            "category": doc.get("category") or "other",
+            "startPage": sorted_p[0],
+            "endPage": sorted_p[-1],
+            "pageCount": len(sorted_p),
+            "pages": sorted_p,
+            "unreadable": False,
+        }]
+
+    doc_staff_verified = doc.get("classificationSource") == "staff_verified" or bool(doc.get("userReclassified"))
+    ai_source = "primary_llm"
+    any_ai_failed = False
+
+    for sec in sections:
+        if sec.get("unreadable"):
+            sec["classificationSource"] = sec.get("classificationSource") or "deterministic_fallback"
+            continue
+        sec_pages = sec.get("pages") or list(range(int(sec.get("startPage", 1)), int(sec.get("endPage", 1)) + 1))
+        sec_sample = [{"page": p, "text": str(pages.get(p) or "")[:1800]} for p in sec_pages if pages.get(p)]
+        if not sec_sample:
+            continue
+        is_staff_verified = sec.get("classificationSource") == "staff_verified" or bool(sec.get("userReclassified")) or (len(sections) == 1 and doc_staff_verified)
+        try:
+            suggestion = azure_suggest(sec_sample)
+            ai_source = _resolve_ai_classification_source()
+            sec["summary"] = suggestion.summary
+            sec["citationPages"] = suggestion.citation_pages or sec_pages
+            if is_staff_verified:
+                sec["classificationSource"] = "staff_verified"
+            else:
+                new_cat = suggestion.category
+                if new_cat == "va-request":
+                    new_cat = "examination-requests"
+                elif new_cat == "hospital":
+                    new_cat = "hospital-surgical"
+                sec["category"] = new_cat
+                sec["classificationSource"] = ai_source
+                sec["reasonCodes"] = []
+                sec["lowConfidenceFallback"] = False
+                sec["confidence"] = 96 if new_cat != "other" else 75
+        except DocumentProcessingError:
+            any_ai_failed = True
+
+    if any_ai_failed:
+        raise DocumentProcessingError("AI summary retry failed; all configured LLM providers are currently unavailable.")
+
+    if len(sections) == 1:
+        overall_summary = sections[0].get("summary", doc.get("processing", {}).get("summary", ""))
+        overall_category = doc.get("category") if doc_staff_verified else sections[0].get("category", doc.get("category", "other"))
+    else:
+        overall_summary = f"Multi-section medical eFolder containing {len(sections)} logical reports across {len(pages) or doc.get('pageCount', 1)} pages."
+        overall_category = doc.get("category", "other")
+
+    final_source = "staff_verified" if doc_staff_verified else ai_source
+    return {
+        "sections": sections,
+        "summary": overall_summary,
+        "category": overall_category,
+        "classificationSource": final_source,
+        "provider": settings.intake_provider if settings.intake_provider != "local" else "ai",
+        "aiUnavailable": False,
+        "retryable": False,
+    }
+
+
 def run_langchain_classification(
     sample: list[dict], *, local_only: bool = False,
 ) -> tuple[ReviewSuggestion, str, bool]:
@@ -1076,6 +1348,9 @@ class IntakeWorkflowState(TypedDict, total=False):
     ai_content_status: str
     retryable: bool
     error: str | None
+    reason_codes: list[str]
+    low_confidence_fallback: bool
+    classification_source: str
 
 
 def node_identify_and_hash(state: IntakeWorkflowState) -> dict:
@@ -1114,7 +1389,13 @@ def node_split_sections(state: IntakeWorkflowState) -> dict:
     pages = state.get("pages", {})
     filename = state.get("filename", "")
     expected_claimant = state.get("expected_claimant")
-    sections = detect_sections(pages, filename, expected_claimant)
+    conservative_offline = bool(state.get("local_only")) or not external_provider_configured()
+    sections = detect_sections(
+        pages,
+        filename,
+        expected_claimant,
+        conservative_offline=conservative_offline,
+    )
     return {"sections": sections}
 
 
@@ -1129,14 +1410,16 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
     if not pages:
         return {
             "category": "other",
-            "summary": "Document contains no readable text layer.",
-            "citation_pages": [1] if pages else [],
+            "summary": "Form/Title: Unreadable or empty document · OCR_TEXT_EMPTY",
+            "citation_pages": [],
             "excerpts": [],
             "error": "No text layer was found. Provide a searchable copy or review the source manually.",
             "provider": "local",
             "ai_unavailable": False,
             "retryable": False,
             "sections": [],
+            "reason_codes": ["OCR_TEXT_EMPTY"],
+            "low_confidence_fallback": False,
         }
 
     suspicious = suspicious_evidence([{"text": text} for text in pages.values()])
@@ -1145,6 +1428,8 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
     local_only = bool(state.get("local_only")) or suspicious
     provider = settings.intake_provider if not local_only and external_provider_configured() else "local"
     ai_unavailable = False
+    low_conf_sections = False
+    admin_other_sections = False
 
     # Classify each logical section individually
     for sec in sections:
@@ -1154,9 +1439,11 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
         
         if sec.get("unreadable") or len(cleaned_sec) < 10:
             sec["category"] = "other"
-            sec["summary"] = "Unreadable scanned content requiring staff review."
+            sec["summary"] = "Form/Title: Unreadable scanned content · OCR_TEXT_EMPTY"
             sec["confidence"] = 0
             sec["citationPages"] = [sec["startPage"]]
+            sec["reasonCodes"] = ["OCR_TEXT_EMPTY"]
+            sec["classificationSource"] = "deterministic_fallback"
         else:
             sec_sample = [{"page": p, "text": pages.get(p, "")[:1800]} for p in sec_pages if pages.get(p)]
             suggestion, prov, ai_unavail = run_langchain_classification(
@@ -1165,24 +1452,46 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
             if ai_unavail:
                 ai_unavailable = True
                 provider = prov
-            
+            sec_source = "deterministic_fallback" if (prov == "local" or ai_unavail) else _resolve_ai_classification_source()
+            sec["classificationSource"] = sec_source
+
+            header_cat, header_low_conf, admin_other = _classify_header_and_forms(sec_sample)
             title_l = sec["title"].lower()
             if "esr intake cover" in title_l or "esr" in title_l:
                 category = "examination-requests"
+                sec_low_conf = False
             elif "discharge summary" in title_l:
                 category = "hospital-surgical"
+                sec_low_conf = False
             elif "scanned clinic note" in title_l:
                 category = "va-medical-records"
+                sec_low_conf = False
             else:
                 category = sec.get("category") or suggestion.category
                 if category == "va-request":
                     category = "examination-requests"
                 elif category == "hospital":
                     category = "hospital-surgical"
-                
+                sec_low_conf = (
+                    (provider == "local" or ai_unavailable)
+                    and category == "other"
+                    and header_low_conf
+                    and not admin_other
+                )
+                if admin_other:
+                    admin_other_sections = True
+
+            if sec_low_conf:
+                low_conf_sections = True
+                sec["reasonCodes"] = ["LOW_CONFIDENCE_FALLBACK"]
+                sec["lowConfidenceFallback"] = True
+            else:
+                sec["reasonCodes"] = []
+                sec["lowConfidenceFallback"] = False
+
             sec["category"] = category
             sec["summary"] = suggestion.summary or cleaned_sec[:240]
-            sec["confidence"] = 96 if category not in ("other",) else 60
+            sec["confidence"] = 45 if sec_low_conf else (96 if category not in ("other",) or admin_other else 60)
             sec["citationPages"] = [p for p in sec_pages]
             
         sp = sec["startPage"]
@@ -1213,6 +1522,28 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
     if not sources and sample:
         sources = sample[:3]
 
+    reason_codes: list[str] = []
+    if any(s.get("unreadable") for s in sections):
+        reason_codes.append("OCR_TEXT_EMPTY")
+    overall_low_conf = (
+        (provider == "local" or ai_unavailable)
+        and overall_category == "other"
+        and low_conf_sections
+        and not admin_other_sections
+    )
+    if overall_low_conf:
+        reason_codes.append("LOW_CONFIDENCE_FALLBACK")
+
+    overall_source = (
+        "deterministic_fallback"
+        if (provider == "local" or ai_unavailable)
+        else (
+            "secondary_llm"
+            if any(s.get("classificationSource") == "secondary_llm" for s in sections)
+            else "primary_llm"
+        )
+    )
+
     return {
         "category": overall_category,
         "summary": overall_summary,
@@ -1223,6 +1554,9 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
         "ai_content_status": "human-review-required" if suspicious else "eligible",
         "ai_unavailable": ai_unavailable,
         "retryable": ai_unavailable,
+        "reason_codes": reason_codes,
+        "low_confidence_fallback": overall_low_conf,
+        "classification_source": overall_source,
     }
 
 
@@ -1246,7 +1580,29 @@ def node_extract_structured_lab(state: IntakeWorkflowState) -> dict:
         combined_text = " ".join(pages.values())
         all_lab_panels = extract_structured_lab_data(combined_text, "laboratory", filename)
 
-    return {"lab_panels": all_lab_panels, "sections": sections}
+    updates: dict = {"lab_panels": all_lab_panels, "sections": sections}
+    if pages and (state.get("provider") == "local" or state.get("ai_unavailable")):
+        for sec in sections:
+            if not sec.get("unreadable"):
+                sec_pages_map = {p: pages.get(p, "") for p in sec.get("pages", [])}
+                sec["summary"] = build_fallback_fact_card(
+                    sec.get("title") or filename,
+                    sec_pages_map,
+                    [sec],
+                    (sec.get("extractedData") or {}).get("labPanels", []),
+                    sec.get("citationPages", []),
+                )
+        if len(sections) == 1 and not sections[0].get("unreadable"):
+            updates["summary"] = sections[0]["summary"]
+        elif sections and not any(s.get("unreadable") for s in sections):
+            updates["summary"] = build_fallback_fact_card(
+                filename,
+                pages,
+                sections,
+                all_lab_panels,
+                state.get("citation_pages", []),
+            )
+    return updates
 
 
 def node_validate_quality(state: IntakeWorkflowState) -> dict:
@@ -1292,7 +1648,9 @@ def node_validate_quality(state: IntakeWorkflowState) -> dict:
         if wrong_patient:
             issues.append("Claimant mismatch: identifies different patient in text")
         if readability == 0:
-            issues.append("Unreadable scanned content: OCR confidence below threshold")
+            issues.append("OCR_TEXT_EMPTY: Unreadable scanned content (no readable text extracted)")
+        elif sec.get("lowConfidenceFallback"):
+            issues.append("LOW_CONFIDENCE_FALLBACK: Header/form rules could not determine category; staff review required")
         elif sec.get("confidence", 100) < 50 and is_unreadable:
             issues.append("Unreadable scanned content: staff verification required")
 
@@ -1318,17 +1676,22 @@ def node_validate_quality(state: IntakeWorkflowState) -> dict:
     integrity = state.get("integrity_status", "passed")
     overall_claimant_match = "mismatch" if any(s.get("wrongPatient") for s in sections) else "aligned"
 
+    reason_codes = list(dict.fromkeys(state.get("reason_codes", [])))
+    if unreadable_pages > 0 and "OCR_TEXT_EMPTY" not in reason_codes:
+        reason_codes.append("OCR_TEXT_EMPTY")
+
     quality = {
         "fileIntegrity": integrity,
         "sha256": sha256_hash,
         "format": file_type,
         "readabilityScore": readability_score,
-        "qualityStatus": "passed" if unreadable_pages == 0 and overall_claimant_match == "aligned" and integrity == "passed" and not any(s.get("isDuplicate") for s in sections) else "needs-review",
+        "qualityStatus": "passed" if unreadable_pages == 0 and overall_claimant_match == "aligned" and integrity == "passed" and not any(s.get("isDuplicate") for s in sections) and not state.get("low_confidence_fallback") else "needs-review",
         "readablePages": readable_pages,
         "totalExpectedPages": len(pages),
         "claimantMatch": overall_claimant_match,
         "ocrApplied": any(s.get("ocrApplied") for s in sections),
         "ocrConfidence": min((s.get("ocrConfidence", 100) for s in sections), default=100),
+        "reasonCodes": reason_codes,
     }
 
     return {
@@ -1338,6 +1701,7 @@ def node_validate_quality(state: IntakeWorkflowState) -> dict:
         "claimant_match": overall_claimant_match,
         "quality": quality,
         "sections": sections,
+        "reason_codes": reason_codes,
     }
 
 
@@ -1395,6 +1759,9 @@ def process_document(
         "sourceHash": final_state.get("sha256_hash", ""),
         "provider": final_state.get("provider", "local"),
         "aiContentStatus": final_state.get("ai_content_status", "eligible"),
+        "reasonCodes": final_state.get("reason_codes", []),
+        "lowConfidenceFallback": bool(final_state.get("low_confidence_fallback")),
+        "classificationSource": final_state.get("classification_source", "deterministic_fallback"),
     }
     if final_state.get("ai_unavailable"):
         ret["aiUnavailable"] = True

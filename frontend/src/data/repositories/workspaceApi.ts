@@ -130,7 +130,7 @@ export const loadRuntime = async () => {
   runtimeMode = runtime.mode;
   return runtime;
 };
-export const loadWorkspace = () => request<WorkspacePayload>('/workspace');
+export const loadWorkspace = () => request<WorkspacePayload>('/workspace', undefined, 60000);
 export const loadCurrentIdentity = async () => {
   try { return await request<WorkspaceIdentity>('/auth/me'); }
   catch (error) {

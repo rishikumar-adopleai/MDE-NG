@@ -450,10 +450,12 @@ export interface EvidenceDocument extends VersionedEntity {
       }[];
     }[];
   };
+  classificationSource?: 'primary_llm' | 'secondary_llm' | 'deterministic_fallback' | 'staff_verified';
   processing?: {
     provider: 'local' | 'ai';
     status: 'queued' | 'indexed' | 'needs-review';
     aiUnavailable?: boolean;
+    classificationSource?: 'primary_llm' | 'secondary_llm' | 'deterministic_fallback' | 'staff_verified';
     finishedAt?: string;
     summary?: string;
     error?: string;
@@ -889,6 +891,7 @@ export interface LogicalDocument {
   wrongPatient: boolean;
   actionRequired: boolean;
   issues: string[];
+  classificationSource?: 'primary_llm' | 'secondary_llm' | 'deterministic_fallback' | 'staff_verified';
   extractedData?: {
     labPanels?: {
       panelName: string;

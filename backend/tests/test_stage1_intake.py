@@ -54,3 +54,68 @@ class Stage1GroundTruth(unittest.TestCase):
    name=item["name"].lower()
    if name=="platelets": name="platelet"
    self.assertIn(name,text);self.assertIn(item["value"],text)
+
+ def test_offline_header_classification_and_fact_card(self):
+  from app.services.intake_processing import local_suggest
+  sample=[{"page":1,"text":"DISCHARGE SUMMARY\nDate of Service: 2025-03-14\nPatient: Jordan Q Demo\nDiagnosis: ICD-10 M17.11\nNote: Patient had an MRI of the knee and blood laboratory tests ordered during inpatient stay."}]
+  res=local_suggest(sample)
+  self.assertEqual(res.category,"hospital-surgical")
+  self.assertIn("Form/Title:",res.summary)
+  self.assertIn("2025-03-14",res.summary)
+  self.assertIn("M17.11",res.summary)
+  self.assertIn("Pages:",res.summary)
+
+  form_sample=[{"page":1,"text":"VA Form 21-4142\nAuthorization to Disclose Information to VA\nDate: 2025-04-01"}]
+  self.assertEqual(local_suggest(form_sample).category,"authorization-consent")
+
+ def test_offline_conservative_undersplit_and_reason_codes(self):
+  dbq_pages=(
+   "DISABILITY BENEFITS QUESTIONNAIRE (DBQ)\nKnee Conditions\nDate of Exam: 2025-05-01\nHistory of knee pain.\f"
+   "Imaging and Lab Discussion\nMRI showed meniscus tear. Hemoglobin was checked.\f"
+   "ICD-10 M23.20 CPT 29881\nExaminer Signature"
+  ).encode("utf-8")
+  res=process_document("knee_dbq.txt",dbq_pages,None,local_only=True)
+  self.assertEqual(len(res["sections"]),1)
+  self.assertEqual(res["category"],"prior-examination")
+  self.assertIn("Form/Title:",res["summary"])
+  self.assertFalse(res["lowConfidenceFallback"])
+
+  ambiguous="Some unlabelled notes without any standard header or clinical table.\nJust plain observations.".encode("utf-8")
+  low_res=process_document("notes.txt",ambiguous,None,local_only=True)
+  self.assertEqual(low_res["category"],"other")
+  self.assertTrue(low_res["lowConfidenceFallback"])
+  self.assertIn("LOW_CONFIDENCE_FALLBACK",low_res["reasonCodes"])
+
+  empty_res=process_document("blank.txt","   \n  ".encode("utf-8"),None,local_only=True)
+  self.assertIn("OCR_TEXT_EMPTY",empty_res["reasonCodes"])
+  self.assertEqual(empty_res["classificationSource"],"deterministic_fallback")
+
+ def test_provenance_source_and_non_destructive_ai_retry(self):
+  from app.services.intake_processing import ReviewSuggestion,retry_ai_summaries_for_document
+  dbq_pages=(
+   "DISABILITY BENEFITS QUESTIONNAIRE (DBQ)\nKnee Conditions\nDate of Exam: 2025-05-01\nHistory of knee pain.\f"
+   "VA Form 21-4142\nAuthorization to Disclose Information\nSigned by claimant."
+  ).encode("utf-8")
+  offline=process_document("packet.txt",dbq_pages,None,local_only=True)
+  self.assertEqual(offline["classificationSource"],"deterministic_fallback")
+  self.assertEqual(len(offline["sections"]),2)
+  # Simulate staff verifying section 1 category as "va-medical-records"
+  offline["sections"][0]["category"]="va-medical-records"
+  offline["sections"][0]["classificationSource"]="staff_verified"
+  offline["sections"][0]["userReclassified"]=True
+  orig_bounds=[(s["startPage"],s["endPage"]) for s in offline["sections"]]
+  pages_map={p["page"]:p["text"] for p in offline["allPages"]}
+
+  doc={"id":"doc-1","title":"packet.txt","category":"prior-examination","pageCount":2,"sections":offline["sections"],"processing":{"summary":offline["summary"],"aiUnavailable":True}}
+  mock_sugg=ReviewSuggestion(category="prior-examination",summary="AI-generated clinical summary for section.",citation_pages=[1])
+  with patch("app.services.intake_processing.azure_suggest",return_value=mock_sugg),patch("app.services.intake_processing._resolve_ai_classification_source",return_value="secondary_llm"):
+   retried=retry_ai_summaries_for_document(doc,pages_map)
+  # Section boundaries & page ranges preserved
+  self.assertEqual([(s["startPage"],s["endPage"]) for s in retried["sections"]],orig_bounds)
+  # Staff-verified category & provenance preserved while summary updated
+  self.assertEqual(retried["sections"][0]["category"],"va-medical-records")
+  self.assertEqual(retried["sections"][0]["classificationSource"],"staff_verified")
+  self.assertEqual(retried["sections"][0]["summary"],"AI-generated clinical summary for section.")
+  # Non-verified section updated to secondary_llm
+  self.assertEqual(retried["sections"][1]["classificationSource"],"secondary_llm")
+  self.assertFalse(retried["aiUnavailable"])

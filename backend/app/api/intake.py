@@ -811,6 +811,40 @@ def retry_document(esr_id: str, document_id: str, _user: CurrentUser = Depends(i
         "authorizedActor": _user.user_id, "authorizedPermissions": ["document:upload"],
     }
     now = timestamp()
+    processing = dict(doc.get("processing") or {})
+    if processing.get("aiUnavailable") and (processing.get("allPages") or doc.get("sections")):
+        from app.services.intake_processing import DocumentProcessingError, retry_ai_summaries_for_document
+
+        pages_map = {
+            int(p["page"]): str(p.get("text") or "")
+            for p in (processing.get("allPages") or processing.get("sources") or [])
+            if isinstance(p, dict) and p.get("page") is not None
+        }
+        try:
+            retried = retry_ai_summaries_for_document(doc, pages_map)
+        except DocumentProcessingError as exc:
+            raise PublicError(503, str(exc)) from exc
+        processing.update({
+            "summary": retried["summary"],
+            "provider": retried["provider"],
+            "aiUnavailable": False,
+            "retryable": False,
+            "classificationSource": retried["classificationSource"],
+            "finishedAt": now,
+        })
+        touch(
+            doc,
+            now,
+            sections=retried["sections"],
+            category=retried["category"],
+            classificationSource=retried["classificationSource"],
+            processing=processing,
+        )
+        job.status = "completed"
+        next_state = save_state(db, state, esr["id"])
+        db.commit()
+        return {"esrId": esr_id, "documentId": document_id, "state": intake_state_view(db, _user, next_state)}
+
     touch(doc, now, classificationStatus="queued", processing={"provider": settings.intake_provider, "status": "queued"})
     touch(esr, now, intakeStatus="processing")
     job.status = "queued"

@@ -66,7 +66,7 @@ def public_document(document: dict) -> dict:
     if not processing:
         return document
     facts = {key: processing[key] for key in (
-        "status", "finishedAt", "summary", "retryable", "aiUnavailable", "sources", "allPages",
+        "status", "finishedAt", "summary", "retryable", "aiUnavailable", "sources", "allPages", "reasonCodes", "lowConfidenceFallback", "classificationSource",
     ) if key in processing}
     facts["provider"] = "ai" if processing.get("provider") not in (None, "", "local", "none") else "local"
     if "error" in processing:
@@ -215,6 +215,7 @@ def with_intake_views(state: dict) -> dict:
                         "issues": sec_issues,
                         "extractedData": sec.get("extractedData", {}),
                         "summary": sec.get("summary", ""),
+                        "classificationSource": sec.get("classificationSource") or d.get("classificationSource") or (d.get("processing", {}) or {}).get("classificationSource"),
                         "administrativeOnly": sec_is_meta,
                     }
                     if sec_is_meta:
@@ -248,6 +249,7 @@ def with_intake_views(state: dict) -> dict:
                     "issues": [i for i in d.get("issues", []) if is_doc_dup or not i.lower().startswith("possible duplicate")],
                     "extractedData": d.get("extractedData", {}),
                     "summary": (d.get("processing", {}) or {}).get("summary", ""),
+                    "classificationSource": d.get("classificationSource") or (d.get("processing", {}) or {}).get("classificationSource"),
                     "administrativeOnly": is_meta,
                 }
                 if is_meta:

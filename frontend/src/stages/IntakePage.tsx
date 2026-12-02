@@ -43,6 +43,13 @@ const sections: { key: CaseSection; label: string; icon: typeof FileText }[] = [
   { key: 'activity', label: 'Activity', icon: Activity },
 ];
 
+const provenanceLabels: Record<'primary_llm' | 'secondary_llm' | 'deterministic_fallback' | 'staff_verified', { label: string; title: string }> = {
+  primary_llm: { label: 'Primary AI', title: 'Classified by Primary AI provider' },
+  secondary_llm: { label: 'Secondary AI', title: 'Classified by Secondary failover AI provider' },
+  deterministic_fallback: { label: 'Deterministic Fallback', title: 'Classified by offline header/form rules' },
+  staff_verified: { label: 'Staff Verified', title: 'Category verified or updated by intake staff' },
+};
+
 function SourceRow({ document, parent, categories, onRetry, onReclassify, busy, isDuplicate }: {
   document: LogicalDocument | EvidenceDocument;
   parent?: EvidenceDocument;
@@ -77,6 +84,8 @@ function SourceRow({ document, parent, categories, onRetry, onReclassify, busy, 
   const wrongPatient = isLogical ? document.wrongPatient : quality?.claimantMatch === 'mismatch';
   const readabilityScore = !pending && quality ? (isLogical ? document.readabilityScore : quality.readabilityScore) : undefined;
   const actionRequired = isLogical ? document.actionRequired : review;
+  const provenanceKey = (isLogical ? document.classificationSource : undefined) ?? document.classificationSource ?? result?.classificationSource;
+  const provenance = provenanceKey ? provenanceLabels[provenanceKey] : undefined;
 
   return <li className={`intake-source${actionRequired ? ' is-action-required' : ''}`}>
     <span className="intake-source-icon"><FileText size={19} aria-hidden="true" /></span>
@@ -84,6 +93,7 @@ function SourceRow({ document, parent, categories, onRetry, onReclassify, busy, 
       <div className="intake-document-title">
         <span className="intake-file-type">{formatRaw}</span><b>{documentName(brief.title)}</b>
         <span className="intake-source-tag">{categoryLabel}</span>
+        {provenance && <span className="intake-source-tag" title={provenance.title}>{provenance.label}</span>}
         {security && <span className={inspectionBlocked ? 'intake-issue-pill unreadable' : 'intake-source-tag'}>
           {inspectionLabel[security]}
         </span>}
