@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -33,7 +34,7 @@ from app.services.va_rules import (
 
 logger = logging.getLogger(__name__)
 STAGE2_PROMPT_VERSION = f"stage2-clinical-triage-v1.6-{hashlib.sha256(STAGE2_TRIAGE_SUMMARIZER_PROMPT.encode()).hexdigest()[:8]}"
-NLP_CACHE_VERSION = "nlp-v4"
+NLP_CACHE_VERSION = "nlp-v7"
 MAX_BATCH_INPUT_CHARS = 60000
 
 
@@ -179,7 +180,7 @@ def node_evaluate_va_rules_and_gaps(graph_state: TriageGraphState) -> dict:
     contentions = graph_state["contentions"]
     packets = dict(graph_state.get("contention_packets") or {})
 
-    program_flags = detect_claim_programs(esr, veteran, contentions)
+    program_flags = detect_claim_programs(esr, veteran, contentions, documents=documents)
 
     for contention in contentions:
         cid = contention["id"]
@@ -289,23 +290,70 @@ def _deterministic_chronological_summary(
 
         for f in active[:3]:
             dt = f"({f['clinicalDate']}) " if f.get("clinicalDate") else ""
-            lines.append(f"{dt}{f['rawExcerpt'][:160].rstrip('.')}.")
+            sec = f"[{f['section']}] " if f.get("section") and f.get("section") != "Clinical Note" else ""
+            lines.append(f"Active {sec}{dt}{f['rawExcerpt'][:160].rstrip('.')}.")
         if historical:
             h0 = historical[0]
             dt = f"({h0['clinicalDate']}) " if h0.get("clinicalDate") else ""
-            lines.append(f"Historical/Resolved: {dt}{h0['rawExcerpt'][:130].rstrip('.')}.")
+            sec = f"[{h0['section']}] " if h0.get("section") and h0.get("section") != "Clinical Note" else ""
+            lines.append(f"Historical/Resolved {sec}{dt}{h0['rawExcerpt'][:130].rstrip('.')}.")
         if suspected:
             s0 = suspected[0]
-            lines.append(f"Suspected: {s0['rawExcerpt'][:130].rstrip('.')}.")
+            sec = f"[{s0['section']}] " if s0.get("section") and s0.get("section") != "Clinical Note" else ""
+            lines.append(f"Suspected {sec}{s0['rawExcerpt'][:130].rstrip('.')}.")
         if negated:
             n0 = negated[0]
-            lines.append(f"Negated/Denied: {n0['rawExcerpt'][:130].rstrip('.')}.")
+            sec = f"[{n0['section']}] " if n0.get("section") and n0.get("section") != "Clinical Note" else ""
+            lines.append(f"Negated/Denied {sec}{n0['rawExcerpt'][:130].rstrip('.')}.")
+        diag_refs = list(dict.fromkeys(
+            f"{mp['documentTitle']} · p. {mp['page']}"
+            for mp in matched_pages
+            if str(mp.get("category") or "").lower() in {"imaging", "diagnostics", "diagnostic", "radiology", "lab", "labs", "labs-imaging", "diagnostic-imaging"}
+        ))
+        for f in matched_facts:
+            has_diag_code = any(c.get("kind") in {"imaging", "audiogram", "neuro", "pft"} for c in (f.get("codes") or []))
+            if f.get("section") == "Diagnostics" or has_diag_code:
+                ref = f"{f.get('documentTitle', '')} · p. {f.get('pageNumber', 1)}"
+                if ref not in diag_refs:
+                    diag_refs.append(ref)
+        if diag_refs:
+            lines.append(f"Attached imaging/diagnostic records for clinician review: {', '.join(diag_refs[:4])}.")
         treatments = list(dict.fromkeys(t for f in matched_facts for t in (f.get("treatments") or [])))
         if treatments:
             lines.append(f"Documented treatments: {', '.join(treatments[:5])}.")
         limits = list(dict.fromkeys(l for f in matched_facts for l in (f.get("functionalLimitations") or [])))
         if limits:
             lines.append(f"Functional limitations: {', '.join(limits[:4])}.")
+        codes = list(dict.fromkeys(
+            f"{c.get('system', 'Code')}: {c.get('code')}"
+            for f in matched_facts
+            for c in (f.get("codes") or [])
+            if c.get("code")
+        ))
+        if codes:
+            lines.append(f"Diagnostic/procedure codes: {', '.join(codes[:6])}.")
+        dated_meas: list[str] = []
+        for f in matched_facts:
+            meas = f.get("measurements") or {}
+            if not meas:
+                continue
+            dt = f" ({f['clinicalDate']})" if f.get("clinicalDate") else ""
+            for mk, mv in meas.items():
+                entry = f"{mk}: {mv}{dt}"
+                if entry not in dated_meas:
+                    dated_meas.append(entry)
+                if len(dated_meas) >= 4:
+                    break
+            if len(dated_meas) >= 4:
+                break
+        if dated_meas:
+            lines.append(f"Dated clinical measurements: {'; '.join(dated_meas)}.")
+        gaps = (packet.get("rulesEval") or {}).get("evidenceGaps") or []
+        gap_msgs = [str(g.get("message") or "").strip() for g in gaps if g.get("message")]
+        if gap_msgs:
+            lines.append(f"Missing-evidence gaps: {'; '.join(gap_msgs[:3])}.")
+        if c_cites:
+            lines.append(f"Citations: [{', '.join(c_cites[:4])}].")
         if not lines and matched_pages:
             lines.append(f"Relevant evidence identified across {len(matched_pages)} page(s); expand evidence excerpts to inspect full records.")
         if not lines:
@@ -752,6 +800,91 @@ def run_guarded_triage_llm(
     return combined, last_provider, False, audit
 
 
+_CITATION_PAGE_RE = re.compile(r"^(.+?)\s*(?:·|\(|,)?\s*p\.?\s*(\d+)\)?$", re.IGNORECASE)
+
+
+def _valid_stage1_doc_pages(documents: list[dict]) -> set[tuple[str, int]]:
+    """Collect valid (documentTitle, pageNumber) pairs from Stage 1 extracted documents."""
+    valid_pages: set[tuple[str, int]] = set()
+    for doc in documents:
+        title = (doc.get("title") or doc.get("sourceReference") or "").strip()
+        if not title:
+            continue
+        processing = doc.get("processing") or {}
+        extracted = (
+            processing.get("allPages")
+            or processing.get("sources")
+            or doc.get("extractedPages")
+            or doc.get("syntheticExcerpts")
+            or []
+        )
+        if extracted:
+            for page in extracted:
+                raw_num = page.get("page") if page.get("page") is not None else page.get("pageNumber")
+                try:
+                    if raw_num is not None:
+                        valid_pages.add((title, int(raw_num)))
+                except (TypeError, ValueError):
+                    continue
+        else:
+            page_count = doc.get("pageCount")
+            try:
+                if page_count:
+                    for num in range(1, int(page_count) + 1):
+                        valid_pages.add((title, num))
+            except (TypeError, ValueError):
+                continue
+    return valid_pages
+
+
+def _filter_valid_stage1_citations(
+    citations: list[str] | None,
+    documents: list[dict],
+) -> list[str]:
+    """Reject AI-returned citation labels whose document title or page is not in Stage 1 extracted pages."""
+    if not citations:
+        return []
+    valid_pages = _valid_stage1_doc_pages(documents)
+    if not valid_pages:
+        return []
+    verified: list[str] = []
+    seen: set[str] = set()
+    for cite in citations:
+        text = str(cite or "").strip()
+        if not text or text in seen:
+            continue
+        match = _CITATION_PAGE_RE.match(text)
+        if not match:
+            continue
+        doc_title = match.group(1).strip().rstrip("·,").strip()
+        page_num = int(match.group(2))
+        if (doc_title, page_num) in valid_pages:
+            seen.add(text)
+            verified.append(text)
+    return verified
+
+
+def _resolve_dossier_source(
+    provider: str | None,
+    *,
+    has_ai_summary: bool,
+    router_audit: dict[str, Any] | None = None,
+    existing_source: str = "",
+) -> str:
+    """Map provider/audit state to canonical dossierSource provenance."""
+    if existing_source == "staff_verified":
+        return "staff_verified"
+    prov = str(provider or "").strip()
+    if not has_ai_summary or not prov or prov == "local":
+        return "deterministic_fallback"
+    lowered = prov.lower()
+    if (router_audit or {}).get("failoverTriggered") and "azure" not in lowered:
+        return "secondary_llm"
+    if any(token in lowered for token in ("secondary", "gemini", "fallback")):
+        return "secondary_llm"
+    return "primary_llm"
+
+
 def node_generate_ai_dossier(graph_state: TriageGraphState) -> dict:
     veteran = graph_state["veteran"]
     documents = graph_state.get("documents") or []
@@ -794,10 +927,12 @@ def node_generate_ai_dossier(graph_state: TriageGraphState) -> dict:
         if practice_summary else det_overview
     )
     case_cites = det_cites
+    router_audit = processing_audit.get("router") or {}
     if ai_result and ai_result.caseOverview.strip():
         case_overview = ai_result.caseOverview.strip()
-        if ai_result.citationLabels:
-            case_cites = ai_result.citationLabels
+        verified_case_cites = _filter_valid_stage1_citations(ai_result.citationLabels, documents)
+        if verified_case_cites:
+            case_cites = verified_case_cites
 
     ai_map = {item.contentionId: item for item in (ai_result.contentions if ai_result else [])}
     for contention in contentions:
@@ -806,13 +941,20 @@ def node_generate_ai_dossier(graph_state: TriageGraphState) -> dict:
         det_text, det_c_cites = det_per_contention.get(cid, ("", []))
         ai_item = ai_map.get(cid)
         if ai_item and ai_item.clinicalSummary.strip():
+            verified_cites = _filter_valid_stage1_citations(ai_item.citationLabels, documents)
             packet["aiSummary"] = ai_item.clinicalSummary.strip()
-            packet["citations"] = ai_item.citationLabels or det_c_cites
+            packet["citations"] = verified_cites or det_c_cites
             packet["summaryProvider"] = ai_provider
+            packet["dossierSource"] = _resolve_dossier_source(
+                ai_provider,
+                has_ai_summary=True,
+                router_audit=router_audit,
+            )
         else:
             packet["aiSummary"] = det_text
             packet["citations"] = det_c_cites
             packet["summaryProvider"] = "local"
+            packet["dossierSource"] = "deterministic_fallback"
         packets[cid] = packet
 
     return {
@@ -928,12 +1070,23 @@ def run_triage_pipeline_for_state(state: dict, esr_id: str, *, allow_llm: bool =
                 seen_metrics.add("speech")
                 discrete_metrics.append({"value": f"{m['speechDiscriminationPercent']}%", "label": "Speech discrimination", "date": f.get("clinicalDate", ""), "source": f"{f.get('documentTitle')} · p. {f.get('pageNumber')}"})
 
+        existing_packet = ((existing or {}).get("contentionsById") or {}).get(cid) or {}
+        resolved_source = _resolve_dossier_source(
+            packet.get("summaryProvider", "local"),
+            has_ai_summary=bool(packet.get("aiSummary")),
+            router_audit=(result.get("processing_audit") or {}).get("router") or {},
+            existing_source=str(existing_packet.get("dossierSource") or ""),
+        )
+        if packet.get("dossierSource") and resolved_source != "staff_verified":
+            resolved_source = packet["dossierSource"]
+
         serialized_contentions[cid] = {
             "contentionId": cid,
             "title": packet.get("title", ""),
             "aiSummary": packet.get("aiSummary", ""),
             "citations": packet.get("citations", []),
             "summaryProvider": packet.get("summaryProvider", "local"),
+            "dossierSource": resolved_source,
             "searchTermsUsed": retrieval.get("searchTerms", [])[:12],
             "usedFallback": retrieval.get("usedFallback", False),
             "matchedEvidence": [
@@ -977,3 +1130,128 @@ def run_triage_pipeline_for_state(state: dict, esr_id: str, *, allow_llm: bool =
     }
     existing_dossiers[esr_id] = dossier
     return dossier
+
+
+def retry_triage_ai_summaries_for_esr(state: dict, esr_id: str) -> dict | None:
+    """Non-destructively retry AI summarization for contentions missing AI-generated summaries.
+
+    Preserves saved triageDraft fields, reviewerRationale, contention statuses,
+    already-approved ExaminationRequirements, and existing staff-verified or AI summaries.
+    """
+    esr = (state.get("esrsById") or {}).get(esr_id)
+    if not esr:
+        return None
+    existing_dossiers = state.setdefault("triageDossiersByEsrId", {})
+    dossier = existing_dossiers.get(esr_id)
+    if not dossier:
+        return run_triage_pipeline_for_state(state, esr_id, allow_llm=True, force=False)
+
+    documents = [
+        state["evidenceDocumentsById"][doc_id]
+        for doc_id in esr.get("evidenceDocumentIds", [])
+        if (state.get("evidenceDocumentsById", {}).get(doc_id) or {}).get("esrId") == esr_id
+    ]
+    all_contentions = [
+        state["contentionsById"][cid]
+        for cid in esr.get("contentionIds", [])
+        if (state.get("contentionsById", {}).get(cid) or {}).get("esrId") == esr_id
+    ]
+    veteran = (state.get("veteransById") or {}).get(esr.get("veteranId"), {})
+    claimant_name = veteran.get("displayName") or ""
+
+    serialized = dict(dossier.get("contentionsById") or {})
+    missing_contentions: list[dict] = []
+    retry_packets: dict[str, dict] = {}
+    all_facts = [
+        fact for fact in (state.get("clinicalFactsById") or {}).values()
+        if fact.get("esrId") == esr_id
+    ]
+
+    for c_item in all_contentions:
+        cid = c_item["id"]
+        packet = dict(serialized.get(cid) or {})
+        source = packet.get("dossierSource") or _resolve_dossier_source(
+            packet.get("summaryProvider"),
+            has_ai_summary=bool(packet.get("aiSummary")),
+        )
+        # Only fill contentions that are still on deterministic fallback and not already staff-verified
+        if source != "deterministic_fallback":
+            continue
+        missing_contentions.append(c_item)
+        # Reconstruct minimal packet structure expected by _build_llm_batches
+        matched_pages = [
+            {
+                "documentId": ev.get("documentId", ""),
+                "documentTitle": ev.get("documentTitle", ""),
+                "category": ev.get("category", ""),
+                "page": ev.get("page", 1),
+                "clinicalDate": ev.get("clinicalDate", ""),
+                "matchedTerms": ev.get("matchedTerms", []),
+                "excerpt": ev.get("excerpt", ""),
+            }
+            for ev in (packet.get("matchedEvidence") or [])
+        ]
+        matched_facts = [
+            f for f in all_facts
+            if f.get("pageNumber") in {mp["page"] for mp in matched_pages}
+        ]
+        retry_packets[cid] = {
+            "contentionId": cid,
+            "title": packet.get("title") or c_item.get("title", ""),
+            "retrieval": {
+                "matchedPages": matched_pages,
+                "matchedFacts": matched_facts,
+                "searchTerms": packet.get("searchTermsUsed") or [],
+                "usedFallback": packet.get("usedFallback", False),
+            },
+            "rulesEval": packet.get("rulesEval") or {},
+            "examSuggestion": packet.get("examSuggestion") or {},
+        }
+
+    if not missing_contentions:
+        return dossier
+
+    ai_result, ai_provider, ai_unavailable, processing_audit = run_guarded_triage_llm(
+        claimant_name,
+        missing_contentions,
+        retry_packets,
+        dossier.get("relationshipMap") or [],
+    )
+    router_audit = processing_audit.get("router") or {}
+    ai_map = {item.contentionId: item for item in (ai_result.contentions if ai_result else [])}
+
+    updated_any = False
+    for c_item in missing_contentions:
+        cid = c_item["id"]
+        packet = dict(serialized.get(cid) or {})
+        ai_item = ai_map.get(cid)
+        if ai_item and ai_item.clinicalSummary.strip():
+            verified_cites = _filter_valid_stage1_citations(ai_item.citationLabels, documents)
+            packet["aiSummary"] = ai_item.clinicalSummary.strip()
+            if verified_cites:
+                packet["citations"] = verified_cites
+            packet["summaryProvider"] = ai_provider
+            packet["dossierSource"] = _resolve_dossier_source(
+                ai_provider,
+                has_ai_summary=True,
+                router_audit=router_audit,
+                existing_source=str(packet.get("dossierSource") or ""),
+            )
+            serialized[cid] = packet
+            updated_any = True
+
+    updated_dossier = dict(dossier)
+    updated_dossier["contentionsById"] = serialized
+    updated_dossier["aiAttempted"] = True
+    updated_dossier["aiUnavailable"] = ai_unavailable
+    updated_dossier["processingAudit"] = processing_audit
+    if updated_any:
+        updated_dossier["aiProvider"] = ai_provider
+        if ai_result and ai_result.caseOverview.strip() and (dossier.get("aiProvider") in (None, "", "local")):
+            updated_dossier["caseOverview"] = ai_result.caseOverview.strip()
+            verified_case_cites = _filter_valid_stage1_citations(ai_result.citationLabels, documents)
+            if verified_case_cites:
+                updated_dossier["caseCitations"] = verified_case_cites
+
+    existing_dossiers[esr_id] = updated_dossier
+    return updated_dossier

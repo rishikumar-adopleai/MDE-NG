@@ -1,6 +1,6 @@
 import { createContext, Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { AppointmentLogistics, Communication, DiagnosticReportedFlag, DocumentReviewDecision, EntityId, FieldValues, Modality, SimulatedDeliveryResponse, StageKey, TriagePlan } from '../domain/model';
-import { generateStageReview, intakeRequest, invalidatePrivateRequests, loadCurrentIdentity, loadRuntime, loadWorkItem, loadWorkspace, onSessionEnded, receiveIntakeSample, receiveIntakeXml, recordSessionActivity, requestIntakeDocumentReview, sendWorkspaceCommand, triggerQAAudit, triggerTriagePrepare, uploadClinicalDBQ, uploadClinicalDiagnostic, validateAndDraftClinical, WorkspaceApiError, type AIStageReview, type WorkspaceIdentity, type WorkspacePayload, type WorkspaceRuntime } from '../data/repositories/workspaceApi';
+import { generateStageReview, intakeRequest, invalidatePrivateRequests, loadCurrentIdentity, loadRuntime, loadWorkItem, loadWorkspace, onSessionEnded, receiveIntakeSample, receiveIntakeXml, recordSessionActivity, requestIntakeDocumentReview, sendWorkspaceCommand, triggerQAAudit, triggerTriagePrepare, triggerTriageRetryAi, uploadClinicalDBQ, uploadClinicalDiagnostic, validateAndDraftClinical, WorkspaceApiError, type AIStageReview, type WorkspaceIdentity, type WorkspacePayload, type WorkspaceRuntime } from '../data/repositories/workspaceApi';
 
 export type CommandResult = { ok: true; message: string; value?: unknown } | { ok: false; message: string };
 export type TriageActionKind = 'draft' | 'approve' | 'clarification' | 'resume' | 'authorizeAce';
@@ -32,6 +32,7 @@ type WorkspaceContextValue = {
   authorizeTriageAce: (id: EntityId, rationale: string) => Promise<CommandResult>;
   escalateDistressAlert: (id: EntityId, note: string) => Promise<CommandResult>;
   prepareTriageDossier: (esrId: EntityId, force?: boolean) => Promise<CommandResult>;
+  retryTriageAiSummary: (esrId: EntityId) => Promise<CommandResult>;
   getWorkItem: <T>(id: string, signal?: AbortSignal) => Promise<T>;
   requestStageReview: (stage: StageKey, entityId: string, signal?: AbortSignal) => Promise<AIStageReview>;
   reviewIntakeDocuments: (esrId: string, signal: AbortSignal, disposition?: { reviewId: string; decision: DocumentReviewDecision }) => Promise<void>;
@@ -345,6 +346,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     }
   }, [acceptState]);
 
+  const retryTriageAiSummary = useCallback(async (esrId: EntityId): Promise<CommandResult> => {
+    try {
+      const version = sessionVersion.current;
+      const result = await triggerTriageRetryAi(esrId);
+      acceptState(result.state, version);
+      return { ok: true, message: 'Missing AI summaries updated without modifying saved plans.' };
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : 'Unable to retry AI clinical summary.' };
+    }
+  }, [acceptState]);
+
   const uploadDBQDocument = useCallback(async (dbqId: EntityId, file: File): Promise<CommandResult> => {
     try {
       const version = sessionVersion.current;
@@ -409,6 +421,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       authorizeTriageAce: (id, rationale) => runTriageAction(id, 'authorizeAce', 'authorizeTriageAce', [id, rationale], 'ACE eligibility authorized by clinician for this examination.'),
       escalateDistressAlert: (id, note) => run('escalateDistressAlert', [id, note], 'Clinical safety alert escalated to authorized staff.'),
       prepareTriageDossier,
+      retryTriageAiSummary,
       getWorkItem,
       requestStageReview: generateStageReview,
       reviewIntakeDocuments,
@@ -454,7 +467,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       updateReworkRootCause: (analyticsId, patch) => run('updateReworkRootCause', [analyticsId, patch], 'Rework root-cause analysis updated.'),
       closeESR: (id, note) => run('closeESR', [id, note], 'ESR closure recorded.'),
     };
-  }, [state, loading, storageError, sessionExpired, runtime, identity, savingIntakeEsrs, busyTriageByContention, triageDraftEdits, setTriageDraftEdit, clearTriageDraftEdit, importIntakeDocument, retryIntakeDocument, receiveIntakeExample, reviewIntakeDocuments, prepareTriageDossier, uploadDBQDocument, uploadDiagnosticDocument, validateAndDraftDBQ, runQAAudit, validateIntake, getWorkItem, run, runTriageAction]);
+  }, [state, loading, storageError, sessionExpired, runtime, identity, savingIntakeEsrs, busyTriageByContention, triageDraftEdits, setTriageDraftEdit, clearTriageDraftEdit, importIntakeDocument, retryIntakeDocument, receiveIntakeExample, reviewIntakeDocuments, prepareTriageDossier, retryTriageAiSummary, uploadDBQDocument, uploadDiagnosticDocument, validateAndDraftDBQ, runQAAudit, validateIntake, getWorkItem, run, runTriageAction]);
 
   return <WorkspaceContext.Provider value={value}><Fragment key={privacyRevision}>{children}</Fragment></WorkspaceContext.Provider>;
 }

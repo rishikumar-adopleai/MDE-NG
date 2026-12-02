@@ -329,7 +329,13 @@ def with_triage_view(state: dict) -> dict:
             c_item = state.get("contentionsById", {}).get(cid)
             if not c_item or c_item.get("simulatedDisposition") == "cancelled":
                 continue
-            packet = (dossier.get("contentionsById") or {}).get(cid, {})
+            packet = dict((dossier.get("contentionsById") or {}).get(cid, {}))
+            packet_source = packet.get("dossierSource") or (
+                "staff_verified"
+                if (c_item.get("status") == "approved-for-exam" or c_item.get("triageDraft"))
+                else ("deterministic_fallback" if packet.get("summaryProvider", "local") == "local" else "primary_llm")
+            )
+            packet["dossierSource"] = packet_source
             req_ids = c_item.get("examinationRequirementIds") or []
             latest_req = state.get("examinationRequirementsById", {}).get(req_ids[-1]) if req_ids else None
             c_status = c_item.get("status", "awaiting-review")
@@ -344,6 +350,7 @@ def with_triage_view(state: dict) -> dict:
                 "contentionId": cid,
                 "title": c_item.get("title", ""),
                 "status": c_status,
+                "dossierSource": packet_source,
                 "requestedDbqs": c_item.get("requestedDbqNames", []),
                 "aceAuthorized": bool(c_item.get("aceAuthorizationReference")),
                 "aceAuthorizationReference": c_item.get("aceAuthorizationReference") or "",
@@ -512,6 +519,8 @@ def apply_triage_command(state: dict, action: str, args: list, actor: str) -> di
             if plan.examCode and plan.examCode != "dynamic" and EXAM_CATALOG[plan.examCode][3] not in plan.dbqs:
                 plan.dbqs.insert(0, EXAM_CATALOG[plan.examCode][3])
             touch(item, now, triageDraft=_serialize_plan(plan), status="in-review")
+            if isinstance(packet, dict) and packet:
+                packet["dossierSource"] = "staff_verified"
             event = "triage-plan-draft-saved"
         else:
             docs = linked_documents(state, item)
@@ -532,6 +541,16 @@ def apply_triage_command(state: dict, action: str, args: list, actor: str) -> di
                     422,
                     f"Authoritative VA ESR instructions require the '{va_pathway}' examination pathway.",
                 )
+
+            # Enforce ACE authorization + dated objective measurements (or MDEO exceptional criteria)
+            if plan.modality == "ace-records-review":
+                if not item.get("aceAuthorizationReference"):
+                    raise PublicError(422, "ACE records-only review requires explicit clinician ACE authorization.")
+                if rules_eval and rules_eval.get("aceEligible") is False:
+                    raise PublicError(
+                        422,
+                        rules_eval.get("aceEligibilityReason") or "ACE records review is blocked without dated objective measurements or MDEO exceptional criteria.",
+                    )
 
             # Enforce BVA Remand guard (RFP 5.1.1.2): require structured scopeChangeAuthorized + reference (no keyword matching)
             is_bva = (dossier.get("programFlags") or {}).get("isBvaRemand", False)
@@ -593,6 +612,22 @@ def apply_triage_command(state: dict, action: str, args: list, actor: str) -> di
             }
             if item.get("aceAuthorizationReference"):
                 requirement["aceAuthorizationReference"] = item["aceAuthorizationReference"]
+            vet = state.get("veteransById", {}).get(esr.get("veteranId", ""), {})
+            sex_pref = (
+                item.get("preferredExaminerSex")
+                or item.get("examinerSexPreference")
+                or esr.get("preferredExaminerSex")
+                or esr.get("examinerSexPreference")
+                or vet.get("preferredExaminerSex")
+                or vet.get("examinerSexPreference")
+                or ""
+            ).strip()
+            if rules_eval.get("isMst5502") or sex_pref:
+                if sex_pref:
+                    requirement["preferredExaminerSex"] = sex_pref
+                    requirement["examinerSexPreferenceLocked"] = True
+                if rules_eval.get("isMst5502"):
+                    requirement["statutoryAuthority"] = "P.L. 116-315 § 5502"
             references = catalog_references(plan.dbqs) if esr.get("examManagement") or esr.get("practiceScenario") else {}
             if references:
                 requirement["dbqCatalogReferences"] = references
@@ -609,6 +644,8 @@ def apply_triage_command(state: dict, action: str, args: list, actor: str) -> di
                 approvedRuleVersion=RULES_VERSION,
                 examinationRequirementIds=[*item["examinationRequirementIds"], requirement_id],
             )
+            if isinstance(packet, dict) and packet:
+                packet["dossierSource"] = "staff_verified"
             key = f"work-scheduling-{requirement_id}"
             state["workItemsById"][key] = {
                 **record(key, now),

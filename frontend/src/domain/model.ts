@@ -1058,12 +1058,15 @@ export interface TriageEvidenceGap {
   recommendedAction: string;
 }
 
+export type DossierSource = 'primary_llm' | 'secondary_llm' | 'deterministic_fallback' | 'staff_verified';
+
 export interface TriageContentionDossier {
   contentionId: EntityId;
   title: string;
   aiSummary: string;
   citations: string[];
   summaryProvider: string;
+  dossierSource?: DossierSource;
   searchTermsUsed: string[];
   usedFallback: boolean;
   matchedEvidence: TriageMatchedEvidence[];
@@ -1130,6 +1133,7 @@ export interface TriageCaseContention {
   contentionId: EntityId;
   title: string;
   status: ContentionStatus;
+  dossierSource?: DossierSource;
   requestedDbqs: string[];
   aceAuthorized: boolean;
   aceAuthorizationReference?: string;

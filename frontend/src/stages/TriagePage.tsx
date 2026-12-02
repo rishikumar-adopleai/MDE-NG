@@ -506,6 +506,26 @@ function ContentionPlanningCard({
       <div className="triage-card-evidence-box">
         <div className="triage-box-label">
           <Stethoscope size={14} /> <HeadingText>Relevant medical evidence</HeadingText> ({matchedEvidence.length} matched page{matchedEvidence.length === 1 ? '' : 's'})
+          {dossier?.dossierSource && (
+            <Status
+              text={
+                dossier.dossierSource === 'staff_verified'
+                  ? 'Staff verified'
+                  : dossier.dossierSource === 'primary_llm'
+                    ? 'Primary AI'
+                    : dossier.dossierSource === 'secondary_llm'
+                      ? 'Secondary AI'
+                      : 'Deterministic brief'
+              }
+              tone={
+                dossier.dossierSource === 'staff_verified'
+                  ? 'green'
+                  : dossier.dossierSource === 'deterministic_fallback'
+                    ? 'amber'
+                    : 'blue'
+              }
+            />
+          )}
           {dossier && dossier.negatedCount > 0 && (
             <span className="triage-negation-note">{dossier.negatedCount} negated/denied statement(s) separated</span>
           )}
@@ -977,12 +997,15 @@ export function TriagePage({
   onSelect,
   onScheduling,
 }: TriageProps) {
-  const { state, prepareTriageDossier } = useWorkspace();
+  const { state, prepareTriageDossier, retryTriageAiSummary, escalateDistressAlert } = useWorkspace();
   const [queueOpen, setQueueOpen] = useState(false);
   const [showCaseEvidence, setShowCaseEvidence] = useState(false);
   const [sourceDrawer, setSourceDrawer] = useState<SourceTarget>();
   const [approvedBanner, setApprovedBanner] = useState<{ esrId: string; title: string; entityId?: string }>();
   const [preparingByEsr, setPreparingByEsr] = useState<Record<string, boolean>>({});
+  const [retryingAiByEsr, setRetryingAiByEsr] = useState<Record<string, boolean>>({});
+  const [escalatingAlertByEsr, setEscalatingAlertByEsr] = useState<Record<string, boolean>>({});
+  const [escalatedAlertByEsr, setEscalatedAlertByEsr] = useState<Record<string, string>>({});
   const [completingByEsr, setCompletingByEsr] = useState<Record<string, boolean>>({});
   const [progressByEsr, setProgressByEsr] = useState<Record<string, number>>({});
   const [prepareErrorsByEsr, setPrepareErrorsByEsr] = useState<Record<string, string>>({});
@@ -1372,13 +1395,40 @@ export function TriagePage({
                 {activeCase.distressAlerts.length > 0 && (
                   <div className="triage-distress-banner" role="alert">
                     <ShieldAlert size={20} />
-                    <div>
+                    <div style={{ flex: 1 }}>
                       <strong><HeadingText>Urgent clinical safety alert</HeadingText> — Staff review required immediately.</strong>
                       {activeCase.distressAlerts.map((alert, i) => (
                         <p key={i}>
                           {alert.documentTitle} (p. {alert.pageNumber}): {alert.reason}
                         </p>
                       ))}
+                      <div style={{ marginTop: '0.5rem', display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+                        <button
+                          type="button"
+                          className="intake-secondary"
+                          disabled={!!escalatingAlertByEsr[activeCase.esrId]}
+                          onClick={async () => {
+                            const esrId = activeCase.esrId;
+                            setEscalatingAlertByEsr(prev => ({ ...prev, [esrId]: true }));
+                            const summary = activeCase.distressAlerts
+                              .map(a => `${a.documentTitle} (p. ${a.pageNumber}): ${a.reason}`)
+                              .join(' | ');
+                            const res = await escalateDistressAlert(esrId, summary);
+                            setEscalatingAlertByEsr(prev => ({ ...prev, [esrId]: false }));
+                            setEscalatedAlertByEsr(prev => ({
+                              ...prev,
+                              [esrId]: res.ok ? 'Safety alert escalated to authorized staff.' : (res.message || 'Escalation failed.'),
+                            }));
+                          }}
+                        >
+                          {escalatingAlertByEsr[activeCase.esrId] ? 'Escalating…' : 'Escalate safety alert'}
+                        </button>
+                        {escalatedAlertByEsr[activeCase.esrId] && (
+                          <span style={{ fontSize: '0.85rem', fontWeight: 600 }}>
+                            {escalatedAlertByEsr[activeCase.esrId]}
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -1395,6 +1445,27 @@ export function TriagePage({
                       text={activeCase.pendingCount === 0 ? 'All Plans Approved' : 'Pending Clinical Review'}
                       tone={activeCase.pendingCount === 0 ? 'green' : 'amber'}
                     />
+                    {activeCase.contentions.some(
+                      c => (c.dossierSource ?? c.dossier?.dossierSource) === 'deterministic_fallback',
+                    ) && (
+                      <button
+                        type="button"
+                        className="intake-secondary"
+                        disabled={!!retryingAiByEsr[activeCase.esrId] || isPreparingActive}
+                        onClick={async () => {
+                          const esrId = activeCase.esrId;
+                          setRetryingAiByEsr(prev => ({ ...prev, [esrId]: true }));
+                          const res = await retryTriageAiSummary(esrId);
+                          setRetryingAiByEsr(prev => ({ ...prev, [esrId]: false }));
+                          if (!res.ok && res.message) {
+                            setPrepareErrorsByEsr(prev => ({ ...prev, [esrId]: res.message }));
+                          }
+                        }}
+                        title="Fill missing AI summaries only without overwriting saved drafts or approved plans"
+                      >
+                        <RefreshCw size={14} /> {retryingAiByEsr[activeCase.esrId] ? 'Retrying AI…' : 'Retry AI Summary'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="intake-secondary"

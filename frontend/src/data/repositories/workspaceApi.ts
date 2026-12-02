@@ -231,6 +231,14 @@ export function triggerTriagePrepare(esrId: string, force = false) {
   );
 }
 
+export function triggerTriageRetryAi(esrId: string) {
+  return request<{ ok: boolean; esrId: string; state: WorkspacePayload }>(
+    `/triage/esrs/${encodeURIComponent(esrId)}/retry-ai`,
+    { method: 'POST' },
+    120000,
+  );
+}
+
 export function matchSchedulingOptions(
   requirementIds: string[],
   facilityId?: string,

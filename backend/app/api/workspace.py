@@ -849,6 +849,91 @@ def prepare_triage_dossier(
     raise PublicError(409, "The workspace changed while preparing triage. Please retry.")
 
 
+@router.post("/triage/esrs/{esr_id}/retry-ai")
+def retry_triage_ai_summary(
+    esr_id: str,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(workspace_reader),
+) -> dict:
+    if settings.app_env != "dev":
+        raise PublicError(503, "This workflow action is unavailable.")
+    if not (has_permission(user, "triage:prepare") or has_permission(user, "intake:validate")
+            or has_permission(user, "clinical:attest")):
+        raise PublicError(403, "This role cannot prepare triage dossiers.")
+    state_for_access = get_state(db, initialize=False)
+    require_case_access(db, user, esr_id, state_for_access)
+    if not has_permission(user, "ai:review"):
+        raise PublicError(403, "AI-assisted triage is not permitted for this account.")
+
+    from app.services.intake_store import timestamp
+    from app.services.triage_pipeline import retry_triage_ai_summaries_for_esr
+    from app.services.triage_store import esr_triage_lock, persist_stage2_normalized
+
+    with esr_triage_lock(esr_id):
+        initial_state = get_state(db)
+        esr = (initial_state.get("esrsById") or {}).get(esr_id)
+        if not esr or esr.get("intakeStatus") not in {"ready-for-triage", "completed"}:
+            raise PublicError(404, "Validated ESR not found in Medical Triage.")
+        verify_staff_evidence(db, user, initial_state, esr_id)
+
+        operation = (
+            "triage.summarize_practice" if practice_triage_summary_allowed(esr)
+            else "triage.prepare_dossier"
+        )
+        computed_state = deepcopy(initial_state)
+        with model_evidence_scope(db, user, initial_state, esr_id, operation) as execution:
+            updated_dossier = retry_triage_ai_summaries_for_esr(computed_state, esr_id)
+
+        for _ in range(5):
+            db.expire_all()
+            latest_state = get_state(db)
+            revalidate_staff_access(db, user, latest_state, {esr_id})
+            if not publication_allowed(execution):
+                require_publication(execution)
+            verify_staff_evidence(db, user, latest_state, esr_id)
+            latest_esr = (latest_state.get("esrsById") or {}).get(esr_id)
+            if not latest_esr:
+                raise PublicError(404, "Validated ESR not found in Medical Triage.")
+
+            revision = latest_state["revision"]
+            if updated_dossier:
+                latest_dossiers = latest_state.setdefault("triageDossiersByEsrId", {})
+                existing_latest = latest_dossiers.get(esr_id) or {}
+                merged_contentions = dict(existing_latest.get("contentionsById") or {})
+                for cid, new_packet in (updated_dossier.get("contentionsById") or {}).items():
+                    old_packet = merged_contentions.get(cid) or {}
+                    # Non-destructive: never overwrite staff_verified or existing AI summaries
+                    if old_packet.get("dossierSource") in {"staff_verified", "primary_llm", "secondary_llm"}:
+                        continue
+                    merged_contentions[cid] = new_packet
+                merged_dossier = {**updated_dossier, "contentionsById": merged_contentions}
+                latest_dossiers[esr_id] = merged_dossier
+                esr_facts = [
+                    row for row in (latest_state.get("clinicalFactsById") or {}).values()
+                    if row.get("esrId") == esr_id
+                ]
+                persist_stage2_normalized(
+                    db,
+                    esr_id,
+                    merged_dossier,
+                    esr_facts,
+                    document_count=len(latest_esr.get("evidenceDocumentIds") or []),
+                    is_stale=False,
+                )
+            try:
+                save_next_state(db, revision, latest_state)
+                capture(db, user, "workflow.committed", "retry_triage_ai", esr=esr_id,
+                        resource=f"retry-ai:{timestamp()}", previous_revision=revision,
+                        revision=latest_state["revision"])
+                db.commit()
+                return {"ok": True, "esrId": esr_id, "state": _with_all_views(project_workspace(db, user, latest_state))}
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
+                db.rollback()
+    raise PublicError(409, "The workspace changed while retrying AI summaries. Please retry.")
+
+
 class ClinicalValidateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
