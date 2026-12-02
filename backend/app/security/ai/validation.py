@@ -30,6 +30,10 @@ def _model_for(schema_name: str):
             from app.services.triage_pipeline import CaseMedicalSummary
 
             return CaseMedicalSummary
+        case "triage_practice_summary":
+            from app.services.triage_pipeline import PracticeTriageSummary
+
+            return PracticeTriageSummary
         case "stage5_qa_clinical_audit":
             from app.services.qa_pipeline import QAAuditLLMResult
 
@@ -98,6 +102,9 @@ def validate_completion(schema_name: str, raw: str, sources: list[dict]) -> None
             _require_citations(data.get("citations"), allowed)
         case "triage_case_summary":
             _verify_triage(data, sources)
+        case "triage_practice_summary":
+            if not data["summary"].strip() or len(data["summary"]) > 500:
+                raise AIPolicyDenied("ai_output_limit")
         case "stage5_qa_clinical_audit":
             if len(data.get("warnings") or []) > 24:
                 raise AIPolicyDenied("ai_output_limit")

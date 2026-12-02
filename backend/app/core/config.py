@@ -15,6 +15,7 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 from app.security.authentication_events import auth_event
 from app.security.policy import canonical_host, canonical_origin
@@ -32,8 +33,19 @@ def backend_path(path: Path) -> Path:
 class Settings(BaseSettings):
     app_name: str = "MDE-NG API"
     app_env: Literal["dev", "prod"] = "dev"
-    database_url: str = ""
-    intake_provider: Literal["local", "azure-openai", "openai-compatible", "secondary", "llm"] = "local"
+    database_url: str = Field(default="", repr=False)
+    db_pool_size: int = Field(default=5, ge=1, le=30)
+    db_max_overflow: int = Field(default=5, ge=0, le=30)
+    db_pool_timeout_seconds: int = Field(default=5, ge=1, le=60)
+    db_pool_recycle_seconds: int = Field(default=900, ge=60, le=3600)
+    db_connect_timeout_seconds: int = Field(default=5, ge=1, le=30)
+    db_statement_timeout_ms: int = Field(default=15000, ge=500, le=120000)
+    db_lock_timeout_ms: int = Field(default=3000, ge=100, le=30000)
+    db_idle_transaction_timeout_ms: int = Field(default=30000, ge=1000, le=120000)
+    db_migration_statement_timeout_ms: int = Field(default=120000, ge=1000, le=1800000)
+    intake_provider: Literal[
+        "local", "azure-openai", "openai-compatible", "secondary", "llm",
+    ] = "local"
     ai_enabled: bool = True
     ai_external_models_enabled: bool = True
     ai_execution_timeout_seconds: int = Field(180, ge=1, le=180)
@@ -69,7 +81,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("SECONDARY_LLM_API_KEY", "LLM_API_KEY"),
     )
     node_binary: str = ""
-    jwt_secret: str = DEFAULT_SECRET
+    jwt_secret: str = Field(default=DEFAULT_SECRET, repr=False)
     jwt_issuer: str = ""
     jwt_audience: str = "mde-ng"
     auth_database_path: Path = DATA_ROOT / "mde-ng-accounts.sqlite3"
@@ -152,7 +164,7 @@ class Settings(BaseSettings):
 
     @property
     def external_llm_enabled(self) -> bool:
-        return bool(self.ai_enabled and self.intake_provider != "local")
+        return self.ai_enabled and self.intake_provider != "local"
 
     @model_validator(mode="after")
     def configure_authentication(self):
@@ -246,61 +258,64 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def configure_storage(self):
-        if self.intake_provider != "local":
-            azure_any = bool(
-                self.azure_openai_endpoint.strip()
-                or self.azure_openai_deployment.strip()
-                or (self.azure_openai_api_key and self.azure_openai_api_key.get_secret_value().strip())
+        if self.intake_provider == "azure-openai":
+            endpoint = urlsplit(self.azure_openai_endpoint)
+            allowed = (
+                ".openai.azure.com",
+                ".cognitiveservices.azure.com",
+                ".services.ai.azure.com",
             )
-            validate_azure = azure_any or (self.intake_provider == "azure-openai" and not self.has_secondary_llm_config)
-            if validate_azure:
-                endpoint = urlsplit(self.azure_openai_endpoint)
-                allowed = (
-                    ".openai.azure.com",
-                    ".cognitiveservices.azure.com",
-                    ".services.ai.azure.com",
-                )
-                base_path = endpoint.path.rstrip("/")
-                project_path = (
-                    endpoint.hostname
-                    and endpoint.hostname.endswith(".services.ai.azure.com")
-                    and fullmatch(r"/api/projects/[A-Za-z0-9_-]+/openai/v1", base_path)
-                )
-                if (
-                    not endpoint.hostname
-                    or not endpoint.hostname.endswith(allowed)
-                    or endpoint.scheme != "https"
-                    or endpoint.username
-                    or endpoint.password
-                    or endpoint.port not in (None, 443)
-                    or (base_path not in ("", "/openai/v1") and not project_path)
-                    or endpoint.query
-                    or endpoint.fragment
-                ):
-                    raise ValueError(
-                        "Set AZURE_OPENAI_ENDPOINT to an approved Azure OpenAI HTTPS resource URL."
-                    )
-                if (
-                    not self.azure_openai_deployment.strip()
-                    or not self.azure_openai_api_key
-                    or not self.azure_openai_api_key.get_secret_value().strip()
-                ):
-                    raise ValueError("Azure OpenAI Intake requires a deployment and API key.")
-            elif not self.has_secondary_llm_config:
+            base_path = endpoint.path.rstrip("/")
+            project_path = (
+                endpoint.hostname
+                and endpoint.hostname.endswith(".services.ai.azure.com")
+                and fullmatch(r"/api/projects/[A-Za-z0-9_-]+/openai/v1", base_path)
+            )
+            if (
+                not endpoint.hostname
+                or not endpoint.hostname.endswith(allowed)
+                or endpoint.scheme != "https"
+                or endpoint.username
+                or endpoint.password
+                or endpoint.port not in (None, 443)
+                or (base_path not in ("", "/openai/v1") and not project_path)
+                or endpoint.query
+                or endpoint.fragment
+            ):
                 raise ValueError(
-                    "External LLM provider requires either Azure OpenAI or LLM_API_URL/SECONDARY_LLM_URL, model, and API key."
+                    "Set AZURE_OPENAI_ENDPOINT to an approved Azure OpenAI HTTPS resource URL."
                 )
-            else:
-                sec_url = urlsplit(self.secondary_llm_url.strip())
-                if sec_url.scheme != "https" or not sec_url.hostname or sec_url.username or sec_url.password:
-                    raise ValueError("Set LLM_API_URL / SECONDARY_LLM_URL to a valid HTTPS URL.")
+            if (
+                not self.azure_openai_deployment.strip()
+                or not self.azure_openai_api_key
+                or not self.azure_openai_api_key.get_secret_value().strip()
+            ):
+                raise ValueError("Azure OpenAI Intake requires a deployment and API key.")
             if self.app_env != "dev":
                 raise ValueError(
                     "The Azure OpenAI Intake adapter is enabled for synthetic development only."
                 )
+        elif self.intake_provider != "local":
+            if self.app_env != "dev":
+                raise ValueError("External Intake providers are enabled for synthetic development only.")
+            endpoint = urlsplit(self.secondary_llm_url.strip())
+            if (
+                endpoint.scheme != "https"
+                or not endpoint.hostname
+                or endpoint.username
+                or endpoint.password
+                or endpoint.query
+                or endpoint.fragment
+                or endpoint.port not in (None, 443)
+                or not self.has_secondary_llm_config
+            ):
+                raise ValueError("Set an HTTPS secondary model URL, model, and API key.")
         if self.app_env == "dev":
             self.database_url = self.database_url or f"sqlite:///{DATA_ROOT / 'mde-ng-dev.sqlite3'}"
-            url = make_url(self.database_url)
+            try:
+                url = make_url(self.database_url)
+            except (ArgumentError, ValueError, TypeError):
+                raise ValueError("Invalid workspace database configuration.") from None
             if url.get_backend_name() != "sqlite":
                 raise ValueError("Development mode requires a SQLite DATABASE_URL.")
             database = url.database
@@ -337,8 +352,19 @@ class Settings(BaseSettings):
             ):
                 raise ValueError("Prod mode requires JWT_ISSUER and a dedicated JWT_SECRET.")
             self.auth_required = True
-            self.database_url = self.database_url.replace(
-                "postgresql://", "postgresql+psycopg://", 1
+            try:
+                url = make_url(self.database_url)
+            except (ArgumentError, ValueError, TypeError):
+                raise ValueError("Invalid PostgreSQL connection configuration.") from None
+            if (
+                not url.host or not url.database
+                or set(url.query) - {"sslmode", "sslrootcert"}
+                or url.query.get("sslmode", "verify-full") != "verify-full"
+                or not isinstance(url.query.get("sslrootcert", ""), str)
+            ):
+                raise ValueError("PostgreSQL requires an explicit host and verified TLS.")
+            self.database_url = url.set(drivername="postgresql+psycopg").render_as_string(
+                hide_password=False
             )
         return self
 

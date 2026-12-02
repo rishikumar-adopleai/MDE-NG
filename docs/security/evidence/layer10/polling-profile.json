@@ -1,0 +1,21 @@
+{
+  "sequential": {
+    "requests": 12,
+    "p50ms": 32.8,
+    "p95ms": 104.47
+  },
+  "concurrent": {
+    "requests": 24,
+    "clients": 3,
+    "p50ms": 59.38,
+    "p95ms": 222.06
+  },
+  "authorizedCases": 1,
+  "byteIdenticalResponses": 36,
+  "responseBytes": 8531,
+  "auditRows": 36,
+  "auditAverageBytes": 934.0,
+  "auditMaximumBytes": 934,
+  "sqliteFileGrowthBytes": 49152,
+  "measurement": "In-process authenticated GET, request throughput bounded by 36 operations; latency includes audit work"
+}

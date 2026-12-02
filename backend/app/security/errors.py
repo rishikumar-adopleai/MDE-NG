@@ -1,4 +1,6 @@
 from http import HTTPStatus
+
+from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from typing import LiteralString
 
 from fastapi import HTTPException as FastAPIHTTPException
@@ -81,3 +83,15 @@ async def validation_error(request: Request, exc: RequestValidationError) -> JSO
             }
         )
     return JSONResponse({"detail": errors}, 422)
+
+
+async def database_error(request: Request, exc: SQLAlchemyError) -> Response:
+    from app.core.database import transient_transaction_conflict
+
+    sqlstate = getattr(exc.orig, "sqlstate", None) if isinstance(exc, DBAPIError) else None
+    conflict = isinstance(exc, IntegrityError) or transient_transaction_conflict(exc) or sqlstate == "55P03"
+    if conflict:
+        request.state.security_reason = "database_transaction_conflict"
+        return JSONResponse({"detail": "The operation conflicts with a current record. Refresh and retry."}, 409)
+    request.state.security_reason = "database_unavailable"
+    return JSONResponse({"detail": "Database service is temporarily unavailable."}, 503)

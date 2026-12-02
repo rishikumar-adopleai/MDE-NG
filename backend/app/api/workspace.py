@@ -27,11 +27,13 @@ from app.security.authorization import (project_workspace, require_case_access,
                                         verified_examiner_id)
 from app.security.policy import opaque_id
 from app.security.privacy import PrivateJSONResponse, project_fields
-from app.security.privacy_model import model_case_allowed
+from app.security.privacy_model import model_case_allowed, practice_triage_summary_allowed
+from app.security.audit.capture import capture, capture_prepared, prepared, projection_case_ids
 from app.security.workflow.bindings import (
     qa_subject, record_attestation, sign_context, stamp_draft, verify_attestation,
 )
 from app.security.workflow.mutations import validate_node_changes
+from app.security.workflow.scope import clinical_runner_state, merge_scoped_result
 from app.security.workflow.commands import Values, parse_arguments, resolve_command_scope
 from app.services.clinical_pipeline import run_clinical_pipeline, with_clinical_view
 from app.services.intake_store import (
@@ -52,7 +54,7 @@ from app.services.scheduling import (
 )
 from app.services.stage_ai import STAGE_TASKS, generate_stage_review, local_stage_review, select_work
 from app.services.triage import TRIAGE_COMMANDS, apply_triage_command, with_triage_view
-from app.services.triage_pipeline import run_triage_pipeline_for_state
+from app.services.triage_pipeline import run_triage_pipeline_for_state, triage_ai_attempted
 from app.services.va_dbq_catalog import reference_forms
 from app.services.workspace_store import get_state, run_engine, save_next_state
 
@@ -156,8 +158,13 @@ def get_workspace(db: Session = Depends(get_db),
     # Portal projections are already deliberately minimal. The staff workbench
     # view builders add queue aggregates and must never run over those views.
     if settings.app_env != "dev" or _user.role != "staff":
+        if projection_case_ids(projected):
+            prepared(db, _user, "workspace_projection", state=projected)
         return projected
-    return _with_all_views(projected)
+    response = _with_all_views(projected)
+    if projected.get("esrsById"):
+        prepared(db, _user, "workspace_projection", state=projected)
+    return response
 
 
 @router.get("/workspace/work-items/{work_id}")
@@ -187,9 +194,9 @@ def get_work_item(work_id: str, db: Session = Depends(get_db),
     detail = outcome.get("detail") if isinstance(outcome, dict) else None
     if isinstance(detail, dict) and "dbq" in detail and "examId" in detail:
         dbq = detail["dbq"]
-        esr_id = dbq.get("esrId")
+        detail_esr_id = dbq.get("esrId")
         exam = (scoped_state.get("examinationsById") or {}).get(detail["examId"]) or {}
-        dossier = (scoped_state.get("triageDossiersByEsrId") or {}).get(esr_id) or {}
+        dossier = (scoped_state.get("triageDossiersByEsrId") or {}).get(detail_esr_id) or {}
         packets = dossier.get("packetsByContentionId") or {}
         stage2_gaps = [
             gap
@@ -223,7 +230,9 @@ def get_work_item(work_id: str, db: Session = Depends(get_db),
         detail["uploadedDbqDocument"] = dbq.get("uploadedDbqDocument")
         detail["validationAlerts"] = dbq.get("validationAlerts", [])
         detail["draftMedicalReview"] = dbq.get("draftMedicalReview")
-    return project_fields(outcome)
+    response = project_fields(outcome)
+    prepared(db, _user, "work_item_review", esr=esr_id, resource=work_id)
+    return response
 
 
 @router.get("/workspace/source-records")
@@ -291,14 +300,16 @@ def ai_review(body: AIReviewRequest, db: Session = Depends(get_db),
 
 
 def run_workflow_action(state: dict, action: str, args: list, actor: str, target_esrs: set[str]) -> dict:
-    outcome = run_engine({"action": action, "args": args, "state": state,
+    compact = clinical_runner_state(state, action, target_esrs)
+    outcome = run_engine({"action": action, "args": args, "state": compact,
                           "actorId": actor, "targetEsrs": sorted(target_esrs)})
     if not isinstance(outcome, dict):
         raise PublicError(503, "The local workflow engine returned an invalid response.")
     if "error" in outcome:
         raise workflow_error(422, outcome)
-    validate_node_changes(state, outcome.get("state"), action, target_esrs,
+    validate_node_changes(compact, outcome.get("state"), action, target_esrs,
                           args=args, value=outcome.get("value"))
+    outcome["state"] = merge_scoped_result(state, compact, outcome["state"])
     return outcome
 
 
@@ -373,7 +384,12 @@ def apply_command(
     if previous:
         if previous.response_json["fingerprint"] != fingerprint:
             raise SecurityRejection(409, "workflow_replay_mismatch", "The command key was already used for a different operation.")
-        return {"state": _with_all_views(project_workspace(db, user, state)),
+        projected = project_workspace(db, user, state)
+        replay_view = _with_all_views(projected)
+        if projected.get("esrsById"):
+            prepared(db, user, "workflow_replay_projection", resource=str(idempotency_key),
+                     state=projected)
+        return {"state": replay_view,
                 "value": project_fields(previous.response_json["value"])}
 
     if body.revision != state["revision"]:
@@ -598,6 +614,7 @@ def apply_command(
             raise PublicError(409, "The new rework case could not be assigned to the original case organization.")
         db.add(CaseOrganization(esr_id=new_id, organization_id=original.organization_id,
                                 assigned_by=user.user_id))
+        db.flush()
         db.add(CaseAccessGrant(account_id=user.user_id, esr_id=new_id, organization_id=original.organization_id,
                                granted_by=user.user_id))
     save_next_state(db, body.revision, next_state)
@@ -627,6 +644,29 @@ def apply_command(
     db.add(IdempotencyRecord(key=str(idempotency_key), response_json={
         "fingerprint": fingerprint, "value": project_fields(outcome["value"]),
     }))
+    audit_type = {
+        "scheduler": "scheduling.committed",
+        "clinician": "clinical.committed",
+        "qa": "qa.committed",
+        "delivery": "delivery.local_committed",
+    }.get(role, "workflow.committed")
+    result = outcome["value"]
+    entity = result.get("entityId") if isinstance(result, dict) else None
+    resource = entity or (args[0] if args and isinstance(args[0], str) else None)
+    requested_resource = args[0] if args and isinstance(args[0], str) else ""
+    report = (next_state.get("dbqsById") or {}).get(requested_resource) or {}
+    qa_record = (next_state.get("qaReviewsById") or {}).get(requested_resource) or {}
+    recorded_revision = qa_record.get("versionId") or report.get("currentVersionId")
+    for target in sorted(target_esrs) or [None]:
+        capture(db, user, audit_type, body.action, esr=target,
+                resource=resource, operation_id=str(idempotency_key),
+                previous_revision=body.revision, revision=next_state["revision"],
+                resource_revision=recorded_revision)
+    projected = project_workspace(db, user, next_state)
+    response = _with_all_views(projected)
+    if projected.get("esrsById"):
+        capture_prepared(db, user, "workflow_response_projection",
+                         resource=str(idempotency_key), state=projected)
     db.commit()
     logger.info("%s", json.dumps({
         "timestamp": datetime.now(UTC).isoformat(), "request_id": request.state.request_id,
@@ -636,8 +676,7 @@ def apply_command(
         "previous_revision": body.revision, "resulting_revision": next_state["revision"],
         "outcome": "success", "severity": "info", "reason": "workflow_command_committed",
     }))
-    return {"value": project_fields(outcome["value"]),
-            "state": _with_all_views(project_workspace(db, user, next_state))}
+    return {"value": project_fields(outcome["value"]), "state": response}
 
 
 @router.post("/scheduling/match")
@@ -723,7 +762,7 @@ def prepare_triage_dossier(
             and existing_proc.get("status") == "completed"
             and existing_dossier
             and existing_dossier.get("sourceDigest") == expected_digest
-            and (not external_provider_configured() or existing_dossier.get("aiAttempted"))
+            and (not external_provider_configured() or triage_ai_attempted(esr, existing_dossier))
         ):
             return {"ok": True, "esrId": esr_id, "state": _with_all_views(project_workspace(db, user, initial_state))}
 
@@ -734,9 +773,13 @@ def prepare_triage_dossier(
         db.commit()
 
         # Run slow NLP + LLM pipeline ONCE outside snapshot commit retry loop
+        operation = (
+            "triage.summarize_practice" if practice_triage_summary_allowed(esr)
+            else "triage.prepare_dossier"
+        )
         computed_state = deepcopy(initial_state)
         try:
-            with model_evidence_scope(db, user, initial_state, esr_id, "triage.prepare_dossier") as execution:
+            with model_evidence_scope(db, user, initial_state, esr_id, operation) as execution:
                 dossier = run_triage_pipeline_for_state(
                     computed_state,
                     esr_id,
@@ -794,6 +837,9 @@ def prepare_triage_dossier(
                 enqueue_triage_job(db, esr_id, actor_id=user.user_id, force=True, evidence_digest=current_digest)
             try:
                 save_next_state(db, revision, latest_state)
+                capture(db, user, "workflow.committed", "prepare_triage", esr=esr_id,
+                        resource=triage_job_id, previous_revision=revision,
+                        revision=latest_state["revision"])
                 db.commit()
                 return {"ok": True, "esrId": esr_id, "state": _with_all_views(project_workspace(db, user, latest_state))}
             except HTTPException as exc:
@@ -836,6 +882,7 @@ def upload_clinical_dbq(
         revision = state["revision"]
         require_clinical_assignment(db, user, state, dbq_id)
         verify_staff_evidence(db, user, state, dbq["esrId"])
+        db.close()
         with model_evidence_scope(
             db, user, state, dbq["esrId"], "clinical.review_dbq", upload=upload,
         ) as execution:
@@ -877,6 +924,8 @@ def upload_clinical_dbq(
         try:
             revalidate_staff_access(db, user, initial_state, {str(dbq["esrId"])})
             save_next_state(db, revision, state)
+            capture(db, user, "clinical.committed", "upload_dbq", esr=dbq["esrId"],
+                    resource=dbq_id, previous_revision=revision, revision=state["revision"])
             db.commit()
             return {
                 "ok": True,
@@ -967,6 +1016,8 @@ def upload_clinical_diagnostic(
         try:
             revalidate_staff_access(db, user, initial_state, {str(order["esrId"])})
             save_next_state(db, revision, state)
+            capture(db, user, "clinical.committed", "upload_diagnostic", esr=order["esrId"],
+                    resource=result_id, previous_revision=revision, revision=state["revision"])
             db.commit()
             return {"ok": True, "orderId": order_id, "parsed": project_fields(parsed), "state": _with_all_views(project_workspace(db, user, state))}
         except HTTPException as exc:
@@ -1005,6 +1056,7 @@ def validate_and_draft_clinical(
                                           user.user_id, {dbq["esrId"]})
             stamp_draft(state, outcome["state"], dbq_id, user.user_id, "human-entry")
             state = outcome["state"]
+        db.close()
         with model_evidence_scope(
             db, user, initial_state, dbq["esrId"], "clinical.review_dbq",
         ) as execution:
@@ -1015,6 +1067,8 @@ def validate_and_draft_clinical(
         try:
             revalidate_staff_access(db, user, initial_state, {str(dbq["esrId"])})
             save_next_state(db, revision, state)
+            capture(db, user, "clinical.committed", "validate_draft", esr=dbq["esrId"],
+                    resource=dbq_id, previous_revision=revision, revision=state["revision"])
             db.commit()
             return {
                 "ok": True,
@@ -1067,11 +1121,15 @@ def run_stage5_qa_audit(
                 review_id,
                 allow_llm=external_provider_configured(),
                 force=force,
+                release_read_transaction=True,
             )
         require_publication(execution)
         try:
             revalidate_staff_access(db, user, state, {esr_id})
             save_next_state(db, revision, state)
+            capture(db, user, "qa.committed", "qa_review_executed", esr=esr_id,
+                    resource=review_id, previous_revision=revision, revision=state["revision"],
+                    resource_revision=review.get("versionId"))
             db.commit()
             return {
                 "ok": True,

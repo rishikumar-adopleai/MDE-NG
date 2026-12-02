@@ -11,6 +11,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.security.ai.runtime import external_enabled
+from app.security.privacy_model import PRACTICE_TRIAGE_SCHEMA, practice_triage_summary_allowed
 from app.services.agent_prompts import STAGE2_TRIAGE_REPAIR_PROMPT, STAGE2_TRIAGE_SUMMARIZER_PROMPT
 from app.services.clinical_nlp import (
     extract_facts_for_document,
@@ -48,6 +49,43 @@ class CaseMedicalSummary(BaseModel):
     caseOverview: str
     citationLabels: list[str]
     contentions: list[ContentionNarrative]
+
+
+class PracticeTriageSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    summary: str
+
+
+def _practice_coverage_summary(contentions: list[dict], documents: list[dict], packets: dict) -> str:
+    counts = {
+        "requestedExams": len(contentions),
+        "linkedDocuments": len(documents),
+        "matchedContentions": sum(
+            bool((packets.get(item["id"], {}).get("retrieval") or {}).get("matchedPages"))
+            for item in contentions
+        ),
+    }
+    result = azure_review_completion(
+        PRACTICE_TRIAGE_SCHEMA,
+        PracticeTriageSummary.model_json_schema(),
+        "Write one short advisory sentence summarizing evidence coverage for a synthetic training "
+        "case using only the three supplied counts. Do not infer medical facts, diagnoses, dates, "
+        "evidence sufficiency, or exam approvals. requestedExams counts the contentions being "
+        "assessed, and matchedContentions counts those with matching evidence pages.",
+        [counts],
+        max_tokens=200,
+        timeout_seconds=25,
+    )
+    return PracticeTriageSummary.model_validate_json(result).summary.strip()
+
+
+def triage_ai_attempted(esr: dict, dossier: dict) -> bool:
+    if practice_triage_summary_allowed(esr):
+        return (
+            (dossier.get("processingAudit") or {}).get("summaryMode") == "practice-counts"
+            and not dossier.get("aiUnavailable")
+        )
+    return bool(dossier.get("aiAttempted"))
 
 
 class TriageGraphState(TypedDict, total=False):
@@ -733,12 +771,28 @@ def node_generate_ai_dossier(graph_state: TriageGraphState) -> dict:
     ai_provider = "local"
     ai_unavailable = False
     processing_audit: dict[str, Any] = {"provider": "local", "batches": 0}
-    if graph_state.get("allow_llm"):
+    practice = practice_triage_summary_allowed(graph_state.get("esr") or {})
+    practice_summary = ""
+    if graph_state.get("allow_llm") and practice:
+        processing_audit["summaryMode"] = "practice-counts"
+        try:
+            practice_summary = _practice_coverage_summary(
+                contentions, graph_state["documents"], packets,
+            )
+            ai_provider = get_last_completion_provider()
+            processing_audit.update(provider=ai_provider, batches=1)
+        except (DocumentProcessingError, ValidationError) as exc:
+            ai_unavailable = True
+            logger.warning("Stage 2 practice coverage summary unavailable (%s).", type(exc).__name__)
+    elif graph_state.get("allow_llm"):
         ai_result, ai_provider, ai_unavailable, processing_audit = run_guarded_triage_llm(
             claimant_name, contentions, packets, relationship_map
         )
 
-    case_overview = det_overview
+    case_overview = (
+        f"AI practice evidence coverage. {practice_summary}\n\n{det_overview}"
+        if practice_summary else det_overview
+    )
     case_cites = det_cites
     if ai_result and ai_result.caseOverview.strip():
         case_overview = ai_result.caseOverview.strip()
@@ -811,7 +865,7 @@ def run_triage_pipeline_for_state(state: dict, esr_id: str, *, allow_llm: bool =
     existing_dossiers = state.setdefault("triageDossiersByEsrId", {})
     existing = existing_dossiers.get(esr_id)
     if not force and existing and existing.get("sourceDigest") == digest:
-        if not allow_llm or existing.get("aiAttempted"):
+        if not allow_llm or triage_ai_attempted(esr, existing):
             return existing
 
     veteran = state.get("veteransById", {}).get(esr.get("veteranId"), {})

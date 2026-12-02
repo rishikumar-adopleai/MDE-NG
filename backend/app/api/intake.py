@@ -18,6 +18,7 @@ from app.agents.intake.parser import (
     scenario_files,
 )
 from app.core.config import settings
+from app.security.audit.capture import capture, prepared
 from app.core.database import get_db
 from app.core.security import CurrentUser, get_current_user
 from app.core.security import has_permission
@@ -96,6 +97,7 @@ def grant_creator_case_access(db: Session, user: CurrentUser, esr_id: str) -> No
         membership.active = True
     if db.get(CaseOrganization, esr_id) is None:
         db.add(CaseOrganization(esr_id=esr_id, organization_id=org_id, assigned_by=user.user_id))
+        db.flush()
     grant = db.scalar(select(CaseAccessGrant).where(
         CaseAccessGrant.account_id == user.user_id,
         CaseAccessGrant.esr_id == esr_id,
@@ -170,6 +172,7 @@ def review_documents(esr_id: str, _user: CurrentUser = Depends(intake_actor),
             "evidenceVersion": evidence_version,
             "decision": "pending", "documentReview": {**review, "reviewId": str(uuid4()), "format": "checklist"}}
     state["aiInsightsById"][key] = item
+    capture(db, _user, "document.changed", "review_prepared", esr=esr_id, resource=key)
     _save_intake_snapshot(db, state, now)
     return {"state": intake_state_view(db, _user, state)}
 
@@ -198,6 +201,8 @@ def decide_document_review(esr_id: str, body: DocumentReviewDecision,
             "id": key, "esrId": esr_id, "entityId": esr_id, "at": now, "actorId": user.user_id,
             "action": "assistance-disposition-recorded", "entityType": "esr", "rationale": summary,
         }
+        capture(db, user, "document.changed", "human_review_disposition", esr=esr_id,
+                resource=key, resulting_state=body.decision)
         _save_intake_snapshot(db, state, now)
     return {"state": intake_state_view(db, user, state)}
 
@@ -468,6 +473,9 @@ def inspect_esr(
         existing = next((esr for esr in state["esrsById"].values()
                          if esr.get("id") in visible_esrs
                          and esr.get("examManagement", {}).get("esrId") == parsed.reference), None)
+        capture(db, _user, "document.inspected", "intake_example_preview",
+                esr=existing["id"] if existing else None)
+        db.commit()
         return {
             "claimantName": parsed.claimant or "",
             "esrReference": parsed.reference,
@@ -527,6 +535,8 @@ def inspect_esr(
     dup_reason = (f"File '{dup_doc.get('title')}' was already uploaded in Case '{dup_doc.get('esrId')}'." if dup_doc
                   else f"An active intake case '{existing_claimant_esr}' already exists for claimant '{claimant_display}'." if existing_claimant_esr else None)
 
+    capture(db, _user, "document.inspected", "intake_upload_preview", count=len(extracted))
+    db.commit()
     return {
         "claimantName": claimant_display,
         "esrReference": metadata["esrReference"],
@@ -650,6 +660,7 @@ def create_esr(
         doc_ids.append(doc_id)
 
     next_state = save_state(db, state, esr["id"])
+    capture(db, user, "document.changed", "intake_received", esr=esr["id"], count=len(doc_ids))
     db.commit()
     return {"esrId": esr["id"], "documentId": doc_ids[0] if doc_ids else None, "documentIds": doc_ids, "state": intake_state_view(db, user, next_state)}
 
@@ -691,6 +702,8 @@ def receive_exam_management(
         for item in attachments:
             doc_ids.append(queue_document(db, state, esr, item.filename, item.content, now,
                                           actor_id=user.user_id, inspection=item))
+        capture(db, user, "document.changed", "exam_management_received",
+                esr=esr["id"], count=len(doc_ids))
         _save_intake_snapshot(db, state, now)
     else:
         intake_case(db, user, esr["id"], state)
@@ -778,6 +791,8 @@ def attach_document(esr_id: str,
                                 actor_id=_user.user_id, inspection=doc)
         doc_ids.append(doc_id)
     next_state = save_state(db, state, esr["id"])
+    for document_id in doc_ids:
+        capture(db, _user, "document.changed", "source_uploaded", esr=esr_id, resource=document_id)
     db.commit()
     return {"esrId": esr_id, "documentId": doc_ids[0] if doc_ids else None, "documentIds": doc_ids, "state": intake_state_view(db, _user, next_state)}
 
@@ -811,44 +826,25 @@ def retry_document(esr_id: str, document_id: str, _user: CurrentUser = Depends(i
         "authorizedActor": _user.user_id, "authorizedPermissions": ["document:upload"],
     }
     now = timestamp()
-    processing = dict(doc.get("processing") or {})
-    if processing.get("aiUnavailable") and (processing.get("allPages") or doc.get("sections")):
-        from app.services.intake_processing import DocumentProcessingError, retry_ai_summaries_for_document
+    processing = doc.get("processing") or {}
+    summary_only = bool(processing.get("aiUnavailable") and processing.get("allPages"))
+    if summary_only:
+        from app.security.ai.policy import COMMON_PERMISSIONS
+        from app.security.ai.runtime import external_provider_configured
 
-        pages_map = {
-            int(p["page"]): str(p.get("text") or "")
-            for p in (processing.get("allPages") or processing.get("sources") or [])
-            if isinstance(p, dict) and p.get("page") is not None
-        }
-        try:
-            retried = retry_ai_summaries_for_document(doc, pages_map)
-        except DocumentProcessingError as exc:
-            raise PublicError(503, str(exc)) from exc
-        processing.update({
-            "summary": retried["summary"],
-            "provider": retried["provider"],
-            "aiUnavailable": False,
-            "retryable": False,
-            "classificationSource": retried["classificationSource"],
-            "finishedAt": now,
-        })
-        touch(
-            doc,
-            now,
-            sections=retried["sections"],
-            category=retried["category"],
-            classificationSource=retried["classificationSource"],
-            processing=processing,
-        )
-        job.status = "completed"
-        next_state = save_state(db, state, esr["id"])
-        db.commit()
-        return {"esrId": esr_id, "documentId": document_id, "state": intake_state_view(db, _user, next_state)}
-
-    touch(doc, now, classificationStatus="queued", processing={"provider": settings.intake_provider, "status": "queued"})
-    touch(esr, now, intakeStatus="processing")
+        required = COMMON_PERMISSIONS | {"document:upload"}
+        if not all(has_permission(_user, permission) for permission in required):
+            raise PublicError(403, "AI summary refresh is not permitted for this account.")
+        if not external_provider_configured():
+            raise PublicError(503, "AI summary refresh is currently unavailable.")
+        verified_original(db, document_id, esr_id, digest, doc=doc, disclosure=True)
+        job.payload = {**job.payload, "summaryOnly": True, "authorizedPermissions": sorted(required)}
+    else:
+        touch(doc, now, classificationStatus="queued", processing={"provider": settings.intake_provider, "status": "queued"})
+        touch(esr, now, intakeStatus="processing")
     job.status = "queued"
     next_state = save_state(db, state, esr["id"])
+    capture(db, _user, "document.changed", "document_requeued", esr=esr_id, resource=document_id)
     db.commit()
     return {"esrId": esr_id, "documentId": document_id, "state": intake_state_view(db, _user, next_state)}
 
@@ -875,7 +871,7 @@ def download_original(
     from app.security.documents.policy import MEDIA_TYPES, safe_filename
 
     filename = quote(redact_text(safe_filename(original.display_filename)), safe="")
-    return Response(
+    response = Response(
         content=original.content,
         media_type=sorted(MEDIA_TYPES[original.file_format])[0],
         headers={
@@ -884,6 +880,8 @@ def download_original(
             "X-Content-Type-Options": "nosniff",
         },
     )
+    prepared(db, user, "original_download", esr=esr_id, resource=document_id)
+    return response
 
 
 @router.post("/esrs/{esr_id}/documents/{document_id}/reinspect")
@@ -925,6 +923,8 @@ def reinspect_document(
     })
     revalidate_staff_access(db, user, state, {esr_id})
     save_next_state(db, state["revision"], state)
+    capture(db, user, "document.changed", "original_reinspected", esr=esr_id,
+            resource=document_id, resulting_state=str(original.scan_status))
     db.commit()
     if failure is not None:
         raise failure

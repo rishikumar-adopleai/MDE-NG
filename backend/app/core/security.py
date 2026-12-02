@@ -65,6 +65,9 @@ def authenticate_request(request: Request) -> CurrentUser:
         selected = request.headers.getlist(WORKSPACE_MODE_HEADER)
         if selected:
             if len(selected) != 1 or selected[0] not in modes:
+                request.state.audit_verified_identity = CurrentUser(
+                    user_id=account["id"], display_name="Workspace user", role=role,
+                )
                 raise SecurityRejection(403, "workspace_mode_denied", "This workspace mode is not assigned.")
             role = selected[0]
             permissions = workspace_permissions(role, permissions)

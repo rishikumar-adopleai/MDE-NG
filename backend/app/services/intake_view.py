@@ -1,4 +1,3 @@
-import re
 from collections import defaultdict
 
 from app.services.intake_common import example_claimant, is_legacy_example

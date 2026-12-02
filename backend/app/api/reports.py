@@ -15,6 +15,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import CurrentUser
 from app.models import Stage3Examiner
+from app.security.audit.capture import capture, prepared
 from app.security.authorization import (
     authorized_esr_ids,
     project_workspace,
@@ -49,13 +50,15 @@ def _csv_cell(value):
     return value
 
 
-def _out(data: dict, fmt: ReportFormat, filename: str, user: CurrentUser, *, download=False):
+def _out(data: dict, fmt: ReportFormat, filename: str, user: CurrentUser,
+         db: Session, state: dict, *, download=False):
     data = report_view(data)
     if fmt == "json":
         response = PrivateJSONResponse(data)
         report_size(response.body, export=download, actor=user.user_id)
         if download:
             response.headers["Content-Disposition"] = f'attachment; filename="{filename}.json"'
+        prepared(db, user, "operational_report", state=state, export=download)
         return response
     rows = data.get("rows")
     if rows is None:
@@ -73,6 +76,7 @@ def _out(data: dict, fmt: ReportFormat, filename: str, user: CurrentUser, *, dow
     writer.writerows({key: _csv_cell(value) for key, value in row.items()} for row in rows)
     body = stream.getvalue().encode("utf-8")
     report_size(body, export=True, actor=user.user_id)
+    prepared(db, user, "operational_report", state=state, export=True)
     return Response(body, media_type="text/csv",
                     headers={"Content-Disposition": f'attachment; filename="{filename}.csv"'})
 
@@ -110,8 +114,8 @@ class ECRRequest(BaseModel):
 def daily(fmt: ReportFormat = Query("json", alias="format"), day: date | None = Query(None, alias="date"),
           db: Session = Depends(get_db), user: CurrentUser = Depends(workspace_reader)):
     day = day or date.today()
-    return _out(daily_status_report(_report_state(db, user, "case:read", fmt), day),
-                fmt, f"daily-nightly-status-{day}", user)
+    state = _report_state(db, user, "case:read", fmt)
+    return _out(daily_status_report(state, day), fmt, f"daily-nightly-status-{day}", user, db, state)
 
 
 @router.get("/monthly-reconciliation")
@@ -119,7 +123,7 @@ def recon(month: str = Query(pattern=r"^\d{4}-\d{2}$"), fmt: ReportFormat = Quer
           db: Session = Depends(get_db), user: CurrentUser = Depends(workspace_reader)):
     state = _report_state(db, user, "delivery:reconcile", fmt)
     return _out(monthly_reconciliation_report(state, *_parse_month(month)),
-                fmt, f"monthly-reconciliation-{month}", user)
+                fmt, f"monthly-reconciliation-{month}", user, db, state)
 
 
 @router.get("/monthly-status-travel")
@@ -127,7 +131,7 @@ def travel(month: str = Query(pattern=r"^\d{4}-\d{2}$"), fmt: ReportFormat = Que
            db: Session = Depends(get_db), user: CurrentUser = Depends(workspace_reader)):
     state = _report_state(db, user, "appointment:read", fmt)
     return _out(monthly_travel_report(state, *_parse_month(month)),
-                fmt, f"monthly-status-travel-{month}", user)
+                fmt, f"monthly-status-travel-{month}", user, db, state)
 
 
 @router.get("/examiner-status")
@@ -142,7 +146,8 @@ def examiners(day: date | None = Query(None, alias="date"), fmt: ReportFormat = 
         if record.get("examinerId")
     }
     records = db.scalars(select(Stage3Examiner).where(Stage3Examiner.examiner_id.in_(linked))).all() if linked else []
-    return _out(examiner_status_report(state, day, records), fmt, f"examiner-status-{day}", user)
+    return _out(examiner_status_report(state, day, records), fmt,
+                f"examiner-status-{day}", user, db, state)
 
 
 @router.get("/turnaround")
@@ -155,7 +160,7 @@ def turnaround(download: bool = False, db: Session = Depends(get_db), user: Curr
     return _out(
         {"report": "esr-turnaround", "formulaStatus": "VA-MDE-contract-v1",
          "asOf": snapshot.isoformat(), "metrics": turnaround_summary(rows), "rows": rows},
-        "json", "esr-turnaround", user, download=download,
+        "json", "esr-turnaround", user, db, state, download=download,
     )
 
 
@@ -184,6 +189,7 @@ def record_ecr(body: ECRRequest, db: Session = Depends(get_db), user: CurrentUse
     save_next_state(db, state["revision"], state)
     record_qa_audit_event(db, user.user_id, "stage6-ecr-reconsideration-recorded", target,
                           {"ecrId": key, "status": status})
+    capture(db, user, "delivery.local_committed", "record_ecr", esr=target, resource=key)
     db.commit()
     return {"ok": True, "record": _ecr_view(row)}
 
@@ -212,4 +218,8 @@ def list_ecr(case_id: str | None = Query(None, max_length=100), db: Session = De
         raise SecurityRejection(413, "privacy_report_row_limit", "The results exceed the report limit.")
     response = PrivateJSONResponse({"records": records})
     report_size(response.body)
+    prepared(db, user, "ecr_report", esr=case_id, state={
+        "revision": state["revision"],
+        "esrsById": {row["reworkEsrId"]: {} for row in records},
+    })
     return response

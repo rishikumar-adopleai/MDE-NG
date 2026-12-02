@@ -132,6 +132,17 @@ def event(name: str, reason: str, context: ExecutionContext | None = None) -> No
     _log.log(
         logging.WARNING if name == "ai_policy_denied" else logging.INFO, json.dumps(record)
     )
+    from app.security.audit.storage import observe
+
+    denied = name == "ai_policy_denied"
+    observe(
+        "ai.denied" if denied else "ai.observed", name, reason=reason,
+        actor=context.actor if context else None, role=context.role if context else None,
+        worker=bool(context and context.lease), esr=context.esr_id if context else None,
+        organization=context.organization if context else None,
+        execution=context.execution_id if context else None,
+        resource=context.operation if context else None,
+    )
 
 
 @contextmanager

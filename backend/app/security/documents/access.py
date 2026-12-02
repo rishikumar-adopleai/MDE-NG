@@ -12,7 +12,11 @@ from app.security.authorization import require_case_access, revalidate_staff_acc
 from app.security.documents.storage import InspectedDocument, require_case_evidence
 from app.security.documents.scanner import ScanStatus
 from app.security.errors import SecurityRejection
-from app.security.privacy_model import model_privacy_scope, model_case_allowed
+from app.security.privacy_model import (
+    model_case_allowed,
+    model_privacy_scope,
+    practice_triage_summary_allowed,
+)
 from app.services.workspace_store import get_state
 
 
@@ -49,8 +53,9 @@ def model_evidence_scope(
 ):
     bind = db.get_bind()
     initial = evidence_context_version(state, esr_id)
-    org = db.get(CaseOrganization, esr_id)
-    organization = org.organization_id if org else None
+    with Session(bind) as fresh:
+        org = fresh.get(CaseOrganization, esr_id)
+        organization = org.organization_id if org else None
     required = COMMON_PERMISSIONS | {OPERATIONS[operation].permission or permission}
 
     def current() -> bool:
@@ -64,13 +69,17 @@ def model_evidence_scope(
                 latest_org = fresh.get(CaseOrganization, esr_id)
                 if latest_org is None or latest_org.organization_id != organization:
                     return False
-                if not model_case_allowed(latest, esr_id):
+                practice_only = operation == "triage.summarize_practice"
+                case = (latest.get("esrsById") or {}).get(esr_id) or {}
+                if practice_only and not practice_triage_summary_allowed(case):
+                    return False
+                if not practice_only and not model_case_allowed(latest, esr_id):
                     return False
                 if evidence_context_version(latest, esr_id) != initial:
                     return False
                 evidence_scope(fresh, latest, esr_id, lambda case: revalidate_staff_access(
                     fresh, actor, latest, {case},
-                ), disclosure=True)
+                ), disclosure=not practice_only)
                 return True
         except SecurityRejection:
             return False

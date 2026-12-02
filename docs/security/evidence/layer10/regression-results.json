@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "results": [
+    {
+      "gate": "backend",
+      "status": "passed",
+      "exitCode": 0,
+      "seconds": 158.06,
+      "tests": 208
+    },
+    {
+      "gate": "test:workspace",
+      "status": "passed",
+      "exitCode": 0,
+      "seconds": 1.8,
+      "tests": 17
+    },
+    {
+      "gate": "test:intake",
+      "status": "passed",
+      "exitCode": 0,
+      "seconds": 0.41,
+      "tests": 6
+    },
+    {
+      "gate": "test:sites",
+      "status": "passed",
+      "exitCode": 0,
+      "seconds": 0.44,
+      "tests": 5
+    },
+    {
+      "gate": "build",
+      "status": "passed",
+      "exitCode": 0,
+      "seconds": 5.59
+    },
+    {
+      "gate": "typescript",
+      "status": "passed",
+      "exitCode": 0,
+      "seconds": 1.77
+    },
+    {
+      "gate": "ruff",
+      "status": "passed",
+      "exitCode": 0,
+      "seconds": 0.02
+    },
+    {
+      "gate": "patch_whitespace",
+      "status": "passed",
+      "exitCode": 0,
+      "seconds": 0.03
+    },
+    {
+      "gate": "postgresql",
+      "status": "skipped",
+      "reason": "requires_separate_disposable_configuration"
+    }
+  ]
+}

@@ -9,6 +9,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import CurrentUser, cookie_security, get_current_user, validate_origin
 from app.security.authentication_events import auth_event
+from app.security.audit.capture import capture
 from app.security.errors import PublicError, SecurityRejection
 from app.security.password_policy import PASSWORD_INPUT_LIMIT, PasswordPolicyError
 from app.security.policy import CSRF_COOKIE, csrf_nonce, csrf_token, opaque_id
@@ -119,8 +120,9 @@ def _set_session(
     account_id: str,
     *,
     expected_epoch: int = 0,
+    login: bool = False,
 ) -> dict[str, bool]:
-    token = create_session(account_id, _session_token(request), expected_epoch=expected_epoch)
+    token = create_session(account_id, _session_token(request), expected_epoch=expected_epoch, login=login)
     response.set_cookie(
         SESSION_COOKIE,
         token,
@@ -170,7 +172,7 @@ def login(body: Credentials, request: Request, response: Response) -> dict[str, 
     identity = authenticate(body.email, body.password.get_secret_value())
     if identity is None:
         raise PublicError(401, "Email or password is incorrect.")
-    result = _set_session(request, response, identity.id, expected_epoch=identity.epoch)
+    result = _set_session(request, response, identity.id, expected_epoch=identity.epoch, login=True)
     auth_event("authentication_succeeded", "password_verified", identity.id)
     return result
 
@@ -241,7 +243,10 @@ def account_permissions_update(
 
 
 @router.get("/me")
-def current_identity(user: AuthenticatedUser) -> dict:
+def current_identity(user: AuthenticatedUser, db: Session = Depends(get_db)) -> dict:
+    if user.workspace_modes and user.role != "admin":
+        capture(db, user, "authorization.workspace", "select_workspace")
+        db.commit()
     return {"id": user.user_id, "displayName": user.display_name,
             "role": user.role, "permissions": sorted(user.permissions),
             "workspaceModes": user.workspace_modes}
@@ -283,6 +288,8 @@ def create_organization(body: OrganizationInput, user: AuthenticatedUser,
     if db.get(Organization, body.organizationId):
         raise PublicError(409, "Organization identifier already exists.")
     db.add(Organization(organization_id=body.organizationId, name=body.name.strip()))
+    capture(db, user, "administration.relationship", "organization_created",
+            organization=body.organizationId)
     db.commit()
     auth_event("organization_scope_created", "administrator_created_organization_scope", user.user_id)
     return {"ok": True}
@@ -307,6 +314,7 @@ def grant_staff_case(esr_id: str, body: StaffCaseGrant, user: AuthenticatedUser,
     if case_org is None:
         db.add(CaseOrganization(esr_id=esr_id, organization_id=body.organizationId,
                                  assigned_by=user.user_id))
+        db.flush()
     membership = db.scalar(select(StaffOrganizationMembership).where(
         StaffOrganizationMembership.account_id == target_id,
         StaffOrganizationMembership.organization_id == body.organizationId,
@@ -315,6 +323,8 @@ def grant_staff_case(esr_id: str, body: StaffCaseGrant, user: AuthenticatedUser,
     if membership is None:
         db.add(StaffOrganizationMembership(account_id=target_id,
                                            organization_id=body.organizationId))
+        capture(db, user, "administration.relationship", "organization_membership_created",
+                organization=body.organizationId, resource=target_id)
     grant = db.scalar(select(CaseAccessGrant).where(
         CaseAccessGrant.account_id == target_id,
         CaseAccessGrant.esr_id == esr_id,
@@ -323,6 +333,8 @@ def grant_staff_case(esr_id: str, body: StaffCaseGrant, user: AuthenticatedUser,
     if grant is None:
         db.add(CaseAccessGrant(account_id=target_id, esr_id=esr_id,
                                organization_id=body.organizationId, granted_by=user.user_id))
+        capture(db, user, "administration.relationship", "case_granted",
+                esr=esr_id, resource=target_id, resulting_state="active")
     db.commit()
     auth_event("case_access_granted", "administrator_granted_case_access", user.user_id)
     return {"ok": True}
@@ -340,6 +352,8 @@ def revoke_staff_case(esr_id: str, account_id: UUID, user: AuthenticatedUser,
     if grant is None:
         raise PublicError(404, "Case assignment not found.")
     grant.active = False
+    capture(db, user, "administration.relationship", "case_revoked",
+            esr=esr_id, resource=str(account_id), resulting_state="inactive")
     db.commit()
     auth_event("case_access_revoked", "administrator_revoked_case_access", user.user_id)
     return {"ok": True}
@@ -363,6 +377,8 @@ def grant_va_scope(account_id: UUID, body: OrganizationBinding, user: Authentica
         db.add(VAOrganizationScope(account_id=str(account_id),
                                    organization_id=body.organizationId,
                                    granted_by=user.user_id))
+    capture(db, user, "administration.relationship", "va_scope_granted",
+            organization=body.organizationId, resource=str(account_id))
     db.commit()
     auth_event("va_scope_granted", "administrator_granted_va_organization_scope", user.user_id)
     return {"ok": True}
@@ -380,6 +396,8 @@ def revoke_va_scope(account_id: UUID, organization_id: str, user: AuthenticatedU
     if scope is None:
         raise PublicError(404, "VA organization scope not found.")
     scope.active = False
+    capture(db, user, "administration.relationship", "va_scope_revoked",
+            organization=organization_id, resource=str(account_id), resulting_state="inactive")
     db.commit()
     auth_event("va_scope_revoked", "administrator_revoked_va_organization_scope", user.user_id)
     return {"ok": True}
@@ -412,6 +430,7 @@ def bind_claimant(account_id: UUID, body: ClaimantBinding, user: AuthenticatedUs
         db.add(ClaimantIdentityBinding(account_id=str(account_id),
                                        veteran_record_id=body.veteranRecordId,
                                        verified_by=user.user_id))
+    capture(db, user, "administration.relationship", "claimant_bound", resource=str(account_id))
     db.commit()
     auth_event("claimant_identity_bound", "administrator_verified_claimant_binding", user.user_id)
     return {"ok": True}
@@ -425,6 +444,7 @@ def unbind_claimant(account_id: UUID, user: AuthenticatedUser,
     if binding is None or not binding.active:
         raise PublicError(404, "Claimant identity binding not found.")
     binding.active = False
+    capture(db, user, "administration.relationship", "claimant_unbound", resource=str(account_id))
     db.commit()
     auth_event("claimant_identity_unbound", "administrator_revoked_claimant_binding", user.user_id)
     return {"ok": True}
@@ -455,6 +475,7 @@ def bind_examiner(account_id: UUID, body: ExaminerBinding, user: AuthenticatedUs
     else:
         db.add(ExaminerIdentityBinding(account_id=str(account_id), examiner_id=body.examinerId,
                                        verified_by=user.user_id))
+    capture(db, user, "administration.relationship", "examiner_bound", resource=str(account_id))
     db.commit()
     auth_event("examiner_identity_bound", "administrator_verified_examiner_binding", user.user_id)
     return {"ok": True}
@@ -468,6 +489,7 @@ def unbind_examiner(account_id: UUID, user: AuthenticatedUser,
     if binding is None or not binding.active:
         raise PublicError(404, "Examiner identity binding not found.")
     binding.active = False
+    capture(db, user, "administration.relationship", "examiner_unbound", resource=str(account_id))
     db.commit()
     auth_event("examiner_identity_unbound", "administrator_revoked_examiner_binding", user.user_id)
     return {"ok": True}

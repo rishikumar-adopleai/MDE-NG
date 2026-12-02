@@ -963,9 +963,12 @@ def run_qa_audit_for_state(
     *,
     allow_llm: bool = True,
     force: bool = False,
+    release_read_transaction: bool = False,
 ) -> dict[str, Any]:
     """Run Stage 5 deterministic rules + complete Stage 2-reused multi-batch AI audit."""
     rules_out = run_deterministic_qa_rules(db, state, review_id)
+    if release_read_transaction and db is not None:
+        db.close()
     review = state["qaReviewsById"][review_id]
     dbq = state["dbqsById"][review["dbqId"]]
     version = state["dbqVersionsById"][review["versionId"]]
@@ -1248,10 +1251,13 @@ def enqueue_qa_audit_job(db: Session, review_id: str, *, actor_id: str,
 def finish_qa_audit_job(job_id: str, lease: str, review_id: str, *, force: bool = False) -> None:
     """Worker entrypoint executed by run_intake_worker when claiming QA_TASK_NAME."""
     from app.services.intake_store import save_state
+    from app.security.audit.capture import worker_event
+    from app.services.job_leases import lease_active, lock_job
     from app.services.workspace_store import get_state
 
     qa_job_id = ""
     expected_version_id = ""
+
     expected_digest = ""
     authorized_payload: dict[str, Any] = {}
 
@@ -1273,7 +1279,9 @@ def finish_qa_audit_job(job_id: str, lease: str, review_id: str, *, force: bool 
 
     # Phase 1: Claim Stage5QAAuditJob metadata & compute AI/rules without holding DB write lock across LLM calls
     with SessionLocal() as db:
-        outbox = db.scalar(select(OutboxJob).where(OutboxJob.id == job_id))
+        outbox = lock_job(db, job_id, lease)
+        if outbox is None:
+            return
         if outbox and isinstance(outbox.payload, dict):
             p = outbox.payload
             authorized_payload = dict(p)
@@ -1286,8 +1294,6 @@ def finish_qa_audit_job(job_id: str, lease: str, review_id: str, *, force: bool 
                 .where(Stage5QAAuditJob.job_id == qa_job_id)
                 .values(status="running", worker_lease=lease, attempts=Stage5QAAuditJob.attempts + 1, updated_at=datetime.now(UTC))
             )
-            db.commit()
-
         state = get_state(db)
         review = (state.get("qaReviewsById") or {}).get(review_id)
         if not review:
@@ -1314,6 +1320,8 @@ def finish_qa_audit_job(job_id: str, lease: str, review_id: str, *, force: bool 
             db.commit()
             return
 
+        db.commit()
+        db.close()
         audit_out = run_qa_audit_for_state(
             None, state, review_id,
             allow_llm=external_provider_configured(), force=force,
@@ -1330,12 +1338,12 @@ def finish_qa_audit_job(job_id: str, lease: str, review_id: str, *, force: bool 
     # Phase 2: Atomic commit with stale/version guard and 409 retry (never re-running LLM on version conflict)
     for _attempt in range(3):
         with SessionLocal() as db:
-            current_job = db.get(OutboxJob, job_id)
+            current_job = lock_job(db, job_id, lease)
             latest_state = get_state(db, initialize=False)
             latest_review = (latest_state.get("qaReviewsById") or {}).get(review_id)
-            if (not current_job or current_job.status != lease or not latest_review or not publication_allowed() or
+            if (not current_job or not latest_review or not publication_allowed() or
                     not current_authorized_revision(db, latest_state, latest_review)):
-                if current_job and current_job.status == lease:
+                if current_job:
                     current_job.status = "blocked"
                     if qa_job_id:
                         db.execute(update(Stage5QAAuditJob).where(Stage5QAAuditJob.job_id == qa_job_id)
@@ -1404,8 +1412,7 @@ def finish_qa_audit_job(job_id: str, lease: str, review_id: str, *, force: bool 
                 .where(OutboxJob.id == job_id, OutboxJob.status == lease)
                 .values(status="completed")
             )
-            if changed.rowcount == 1:
-                db.commit()
-            else:
+            if changed.rowcount == 1 and lease_active(lease):
+                worker_event(db, "qa_job_finished", job_id, authorized_payload, status="completed")
                 db.commit()
             return

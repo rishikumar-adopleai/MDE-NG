@@ -13,11 +13,17 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models import CaseAccessGrant, DocumentOriginal, OutboxJob, WorkspaceSnapshot
+from app.security.ai.policy import COMMON_PERMISSIONS
 from app.security.ai.runtime import AIPolicyDenied, execution_scope, publication_allowed
 from app.security.ai.validation import validate_completion
 from app.security.documents.scanner import ScanResult, ScanStatus
 from app.security.documents.storage import InspectedDocument, store_original
-from app.security.privacy_model import model_privacy_scope
+from app.security.privacy_model import (
+    PRACTICE_TRIAGE_SCHEMA,
+    PrivacyDisclosureDenied,
+    model_privacy_scope,
+    prepare_model_input,
+)
 from app.security.roles import STAGE_PERMISSION
 from app.services.accounts import (
     SESSION_COOKIE,
@@ -31,7 +37,7 @@ from app.services.intake_processing import (
     azure_review_completion,
     process_document,
 )
-from app.services.intake_store import add_case, process_next_job, refresh_intake_work
+from app.services.intake_store import add_case, enqueue_triage_job, process_next_job, refresh_intake_work
 from app.services.stage_ai import StageReview
 from app.services.workspace_store import WORKSPACE_ID, empty_workspace
 from security import test_request_security as fixture
@@ -389,6 +395,60 @@ class AIRouteTests(unittest.TestCase):
         insight = result.json()["state"]["aiInsightsById"][f"document-review-{self.case}"]
         self.assertEqual(insight["documentReview"]["mode"], "deterministic-only")
 
+    def test_practice_triage_sends_only_counts_through_api_and_worker(self):
+        self.seed(text="Confidential-looking synthetic evidence. Right knee pain.", all_stages=True)
+        with Session(self.fixture.engine) as db:
+            snapshot = db.get(WorkspaceSnapshot, WORKSPACE_ID)
+            state = deepcopy(snapshot.state)
+            state["esrsById"][self.case].update(
+                intakeStatus="ready-for-triage", isSimulated=True,
+                practiceScenario={"requestReference": "PRIVATE-FIXTURE-IDENTIFIER"},
+            )
+            state["evidenceDocumentsById"][self.doc_id].pop("security")
+            db.delete(db.get(DocumentOriginal, self.doc_id))
+            snapshot.state = state
+            db.commit()
+
+        def provider(request):
+            body = json.loads(request.content)
+            self.assertEqual(body["response_format"]["json_schema"]["name"], PRACTICE_TRIAGE_SCHEMA)
+            self.assertEqual(
+                json.loads(body["messages"][1]["content"]),
+                [{"requestedExams": 1, "linkedDocuments": 1, "matchedContentions": 1}],
+            )
+            return httpx.Response(200, json={"choices": [{
+                "finish_reason": "stop",
+                "message": {"content": json.dumps({"summary": "One document was linked."})},
+            }]})
+
+        handler = Mock(side_effect=provider)
+        with patch.object(settings, "document_legacy_synthetic", True), wire(handler):
+            uri = f"/api/triage/esrs/{self.case}/prepare"
+            response = self.fixture.client.post(uri, headers=self.headers)
+            self.assertEqual(response.status_code, 200, response.json().get("detail"))
+            self.assertIn("AI practice evidence coverage. One document was linked.", response.text)
+            self.assertEqual(self.fixture.client.post(uri, headers=self.headers).status_code, 200)
+            handler.assert_called_once()
+
+            with Session(self.fixture.engine) as db:
+                self.assertTrue(enqueue_triage_job(db, self.case, actor_id=self.fixture.actor, force=True))
+                db.commit()
+            with patch("app.services.intake_store.SessionLocal",
+                       side_effect=lambda: Session(self.fixture.engine)):
+                self.assertTrue(process_next_job())
+            self.assertEqual(handler.call_count, 2)
+
+    def test_practice_model_input_rejects_added_fields_and_text_values(self):
+        counts = {"requestedExams": 1, "linkedDocuments": 1, "matchedContentions": 0}
+        with model_privacy_scope("fixture", {}):
+            for untrusted in (
+                {**counts, "excerpts": ["private fixture"]},
+                {**counts, "linkedDocuments": "private fixture"},
+                {**counts, "matchedContentions": 2},
+            ):
+                with self.subTest(untrusted=untrusted), self.assertRaises(PrivacyDisclosureDenied):
+                    prepare_model_input(ORIGIN, [ORIGIN], PRACTICE_TRIAGE_SCHEMA, [untrusted])
+
     def test_evidence_version_invalidates_stored_pending_review(self):
         self.seed()
         uri = f"/api/intake/esrs/{self.case}/document-review"
@@ -586,6 +646,75 @@ class AIExecutionTests(unittest.TestCase):
 
 
 class AIWorkerTests(unittest.TestCase):
+    def test_summary_refresh_runs_in_the_secured_worker_and_keeps_staff_classification(self):
+        scenario = AIRouteTests()
+        scenario.setUp()
+        self.addCleanup(scenario.doCleanups)
+        scenario.seed()
+        fixture_context = scenario.fixture
+        admin = create_account("retry-admin@example.invalid", fixture.PASSWORD, role="admin")
+        grant_account_permissions(
+            create_session(admin, None), fixture_context.actor,
+            set(COMMON_PERMISSIONS) | {"case:read", "intake:receive", "document:upload"},
+        )
+        fixture_context.client.cookies.set(
+            SESSION_COOKIE,
+            create_session(fixture_context.actor, None, expected_epoch=2),
+        )
+        job_id = scenario.doc_id.removeprefix("doc-")
+        with Session(fixture_context.engine) as db:
+            snapshot = db.get(WorkspaceSnapshot, WORKSPACE_ID)
+            state = deepcopy(snapshot.state)
+            doc = state["evidenceDocumentsById"][scenario.doc_id]
+            doc["category"] = "va-medical-records"
+            doc["classificationSource"] = "staff_verified"
+            doc["processing"] = {
+                "summary": "Original fallback.", "aiUnavailable": True, "retryable": True,
+                "allPages": [{"page": 1, "text": "Continue exercises as tolerated."}],
+            }
+            doc["sections"] = [{
+                "sectionId": "sec-1", "category": "va-medical-records",
+                "startPage": 1, "endPage": 1, "pages": [1], "classificationSource": "staff_verified",
+            }]
+            snapshot.state = state
+            db.add(OutboxJob(
+                id=job_id, task_name="intake.process_document", status="failed",
+                payload={"documentId": scenario.doc_id},
+            ))
+            db.commit()
+
+        handler = Mock(return_value=httpx.Response(200, json={"choices": [{
+            "finish_reason": "stop", "message": {"content": json.dumps({
+                "category": "other", "summary": "Documented exercises as tolerated.",
+                "citation_pages": [1],
+            })},
+        }]}))
+        with (
+            wire(handler),
+            patch("app.services.intake_processing._global_model_router", AgenticModelRouter()),
+            patch("app.services.intake_store.SessionLocal",
+                  side_effect=lambda: Session(fixture_context.engine)),
+        ):
+            response = fixture_context.client.post(
+                f"/api/intake/esrs/{scenario.case}/documents/{scenario.doc_id}/retry",
+                headers=fixture_context.csrf_headers(),
+            )
+            self.assertEqual(response.status_code, 202, response.json().get("detail"))
+            handler.assert_not_called()
+            self.assertTrue(process_next_job())
+            handler.assert_called_once()
+
+        with Session(fixture_context.engine) as db:
+            job = db.get(OutboxJob, job_id)
+            self.assertEqual(job.status, "completed")
+            state = db.get(WorkspaceSnapshot, WORKSPACE_ID).state
+            doc = state["evidenceDocumentsById"][scenario.doc_id]
+            self.assertEqual(doc["category"], "va-medical-records")
+            self.assertEqual(doc["classificationSource"], "staff_verified")
+            self.assertEqual(doc["sections"][0]["summary"], "Documented exercises as tolerated.")
+            self.assertEqual(doc["sections"][0]["pages"], [1])
+            self.assertFalse(doc["processing"]["aiUnavailable"])
+
     def test_pending_document_job_uses_local_processing_while_models_are_disabled(self):
         context = fixture.SecurityHttpTests()
         context.setUp()

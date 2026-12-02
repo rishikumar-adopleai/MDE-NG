@@ -1,0 +1,192 @@
+{
+  "case": "esr-local-a70d2cd740c1",
+  "evidence": "doc-92ea218a-eb7a-4636-ad6b-910d95087d79",
+  "exam": "exam-105ead01bce0",
+  "appointments": [
+    "appt-7ad9679320a8"
+  ],
+  "diagnosticOrders": [
+    "diag-order-7393ac1fe745"
+  ],
+  "report": "dbq-2230f4a176cd",
+  "signedReportVersion": "dbq-ver-8359cd01192b",
+  "signedRevisionNumber": 2,
+  "separateSignerAndReviewer": true,
+  "qaApproval": "qa-dbq-2230f4a176cd-1796197030933",
+  "deliveryPackage": "pkg-esr-local-a70d2cd740c1-1796197063553",
+  "sameVersionInPreparedManifest": true,
+  "closed": true,
+  "aiEnabled": false,
+  "mandatoryFindingsRequired": 0,
+  "caseAuditEvents": [
+    {
+      "sequence": 29,
+      "id": "7a7a7bf23a0445e1b22af9088ec8887e",
+      "operation": "intake_received"
+    },
+    {
+      "sequence": 31,
+      "id": "803363f73447419792fd2adbd92fba4a",
+      "operation": "lease_acquired"
+    },
+    {
+      "sequence": 32,
+      "id": "9c1a5c616c2d419387d69e6edb3292c2",
+      "operation": "job_authorization_denied"
+    },
+    {
+      "sequence": 50,
+      "id": "2e199313e8434d979696f46aa6d8744a",
+      "operation": "document_requeued"
+    },
+    {
+      "sequence": 52,
+      "id": "8e6fc3bd15964a08b8381d3182e529ac",
+      "operation": "lease_acquired"
+    },
+    {
+      "sequence": 53,
+      "id": "4a66bc1dd91149c79cfe60812fd8fce9",
+      "operation": "document_job_finished"
+    },
+    {
+      "sequence": 57,
+      "id": "ddaa75bc90b74dcba72b97bca219a26f",
+      "operation": "validateIntake"
+    },
+    {
+      "sequence": 59,
+      "id": "6b678e36b0c04753acce1b3a4bdf613a",
+      "operation": "lease_acquired"
+    },
+    {
+      "sequence": 60,
+      "id": "43334a87e63e4be69148085f0dff3678",
+      "operation": "prepare_triage"
+    },
+    {
+      "sequence": 61,
+      "id": "9efb98c7e1784f76bec2e8c96240f380",
+      "operation": "triage_job_finished"
+    },
+    {
+      "sequence": 66,
+      "id": "0f58caaa314840a2b160350d75cb7ba1",
+      "operation": "approveTriagePlan"
+    },
+    {
+      "sequence": 70,
+      "id": "21313c8e33044bc8a71552431e6b412e",
+      "operation": "holdAppointment"
+    },
+    {
+      "sequence": 73,
+      "id": "64380e7dbdd34c0aa0c8317298ecf2a9",
+      "operation": "recordOutreach"
+    },
+    {
+      "sequence": 76,
+      "id": "dd0e389b24fe45078d9b6083bfa2a777",
+      "operation": "recordAppointmentLogistics"
+    },
+    {
+      "sequence": 79,
+      "id": "3a8957d2f2be49b7b35cdf97c88289eb",
+      "operation": "confirmAppointment"
+    },
+    {
+      "sequence": 84,
+      "id": "f2731b5f132c463e8227e6deb326f66e",
+      "operation": "recordExamEncounter"
+    },
+    {
+      "sequence": 87,
+      "id": "03db66bbff9443cbbe26a547371ee7a0",
+      "operation": "recordDiagnosticResult"
+    },
+    {
+      "sequence": 90,
+      "id": "7c8c0330c25b49f59f247fa981a7762e",
+      "operation": "reviewDiagnostic"
+    },
+    {
+      "sequence": 93,
+      "id": "551aad3d596349038767a0325de04c12",
+      "operation": "saveDBQDraft"
+    },
+    {
+      "sequence": 96,
+      "id": "04abe99e81084c28bbbc831a38642420",
+      "operation": "completeClinicalReview"
+    },
+    {
+      "sequence": 101,
+      "id": "839bfd100a814764904da429a5c7ceee",
+      "operation": "case_granted"
+    },
+    {
+      "sequence": 103,
+      "id": "30c9018aa1cf4d52aa2940c5382bff0b",
+      "operation": "runQAChecklist"
+    },
+    {
+      "sequence": 106,
+      "id": "c6e30b65a526469db758ae5ce94c67b7",
+      "operation": "approveQAReview"
+    },
+    {
+      "sequence": 109,
+      "id": "5757302ead0e4cd0b3b3699e636c6b61",
+      "operation": "ensureResultsPackage"
+    },
+    {
+      "sequence": 112,
+      "id": "d3ea0549e4094394a1e7cc5796ff8754",
+      "operation": "validateResultsPackage"
+    },
+    {
+      "sequence": 115,
+      "id": "7b008f20c70647f6bfec4c7491db1db5",
+      "operation": "prepareResultsPackage"
+    },
+    {
+      "sequence": 118,
+      "id": "780ce015eb1841f38433310ed157051b",
+      "operation": "simulatePackageTransmission"
+    },
+    {
+      "sequence": 121,
+      "id": "6ab1b452dfba4ebbbcd146041184ce86",
+      "operation": "recordSimulatedPackageResponse"
+    },
+    {
+      "sequence": 124,
+      "id": "87d01700e0614b028dffcfe7fa245f0a",
+      "operation": "closeESR"
+    }
+  ],
+  "streams": {
+    "account": 39,
+    "workspace": 125
+  },
+  "postClosureRevocation": {
+    "readStatus": 404,
+    "mutationStatus": 404,
+    "workspaceOmittedCase": true,
+    "events": {
+      "case_revoked": {
+        "sequence": 128,
+        "auditEvent": "4e46c35f19d744569a26f1fda0663b24"
+      },
+      "api.cases.esr_id": {
+        "sequence": 129,
+        "auditEvent": "3959a7d1f85d4670820f2c7b9a6487c7"
+      },
+      "ensureResultsPackage": {
+        "sequence": 130,
+        "auditEvent": "70f508b2a50044f8a7e1656c09461761"
+      }
+    },
+    "workspaceEntriesVerified": 130
+  }
+}

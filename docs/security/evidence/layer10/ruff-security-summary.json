@@ -1,0 +1,14 @@
+{
+  "tool": "Ruff 0.17.6",
+  "focusedExitCode": 0,
+  "baselineSecurityRuleExitCode": 1,
+  "counts": {
+    "S314": 3,
+    "S608": 12,
+    "S105": 3,
+    "S603": 3,
+    "S112": 1,
+    "S324": 2,
+    "S110": 2
+  }
+}

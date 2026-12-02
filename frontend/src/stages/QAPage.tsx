@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   ClipboardCheck,
   FileText,
@@ -46,12 +47,13 @@ function citationSources(
   });
 }
 
-function QASourceList({ sources, label, onOpenSource }: {
+function QASourceList({ sources, label, onOpenSource, inline = false }: {
   sources: QASource[];
   label: string;
   onOpenSource: (target: SourceTarget) => void;
+  inline?: boolean;
 }) {
-  return <ul className="qa-source-list" aria-label={label}>
+  return <ul className={inline ? 'qa-source-list qa-source-list-inline' : 'qa-source-list'} aria-label={label}>
     {sources.map(source => <li key={source.key}>
       <button type="button" className="qa-source-button" onClick={() => onOpenSource(source)}>
         <span className="qa-source-icon"><FileText size={16} aria-hidden="true" /></span>
@@ -143,6 +145,7 @@ function ReviewReport({
   const { state, runQAChecklist, runQAAudit, approveQAReview, addQAFinding } = useWorkspace();
   const { pending, feedback, execute } = useStageAction();
   const { review, dbq, current, fields } = detail;
+  const clinicianSummary = dbq.draftMedicalReview?.summary;
   const [section, setSection] = useState<'report' | 'checks' | 'findings'>('report');
   const [comparison, setComparison] = useState('');
   const [approvalNote, setApprovalNote] = useState('');
@@ -313,16 +316,19 @@ function ReviewReport({
             )}
           </div>
         ))}</dl>
-        {Boolean((dbq as unknown as { draftMedicalReview?: { summary?: string } }).draftMedicalReview?.summary) && (
-          <details style={{ marginTop: 10 }}>
-            <summary>Stage 4 Clinician Medical Review Summary</summary>
-            <p style={{ marginTop: 6 }}>{(dbq as unknown as { draftMedicalReview?: { summary?: string } }).draftMedicalReview?.summary}</p>
+        {clinicianSummary && (
+          <details className="qa-clinician-summary">
+            <summary>
+              <span>Stage 4 Clinician Medical Review Summary</span>
+              <ChevronDown size={16} aria-hidden="true" />
+            </summary>
+            <div className="qa-clinician-summary-body"><p>{clinicianSummary}</p></div>
           </details>
         )}
       </StageBlock>
       <StageBlock title="Linked source evidence">
         {linkedSources.length > 0
-          ? <QASourceList sources={linkedSources} label="Linked source evidence" onOpenSource={onOpenSource} />
+          ? <QASourceList sources={linkedSources} label="Linked source evidence" onOpenSource={onOpenSource} inline />
           : <p className="stage-muted">No source documents are linked to this report.</p>}
       </StageBlock>
     </>}

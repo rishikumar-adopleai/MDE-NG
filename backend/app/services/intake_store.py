@@ -5,12 +5,13 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.database import SessionLocal
+from app.core.database import SessionLocal, retry_database_transaction
 from app.models import CaseOrganization, OutboxJob
+from app.security.audit.capture import worker_event
 from app.security.ai.policy import COMMON_PERMISSIONS, OPERATIONS
 from app.security.ai.runtime import execution_scope, external_provider_configured, publication_allowed
 from app.security.documents.scanner import ScanStatus
@@ -22,7 +23,12 @@ from app.security.documents.storage import (
 )
 from app.security.errors import PublicError, SecurityRejection
 from app.services.intake_common import example_claimant
-from app.services.intake_processing import DocumentProcessingError, process_document
+from app.services.intake_processing import (
+    DocumentProcessingError,
+    process_document,
+    retry_ai_summaries_for_document,
+)
+from app.services.job_leases import claim_next, lease_active, lock_job
 from app.services.intake_view import (
     EVIDENCE_CATEGORIES,
     READABLE_EVIDENCE_BLOCKER,
@@ -229,33 +235,21 @@ def queue_document(db: Session, state: dict, esr: dict, filename: str, content: 
 
 
 def claim_job() -> tuple[str, str, str, dict] | None:
-    now = int(time.time())
-    with SessionLocal() as db:
-        candidate = db.execute(
-            select(OutboxJob.id, OutboxJob.task_name, OutboxJob.status).where(
-                OutboxJob.task_name.in_((TASK_NAME, TRIAGE_TASK_NAME, QA_TASK_NAME)),
-                or_(OutboxJob.status == "queued",
-                    and_(OutboxJob.status.like("run:%"), OutboxJob.status <= f"run:{now:010d}")),
-            ).order_by(OutboxJob.created_at).limit(1)
-        ).first()
-        if not candidate:
-            return None
-        job_id, task_name, status = candidate
-        lease = f"run:{now + 180:010d}"
-        result = db.execute(update(OutboxJob).where(OutboxJob.id == job_id, OutboxJob.status == status)
-                            .values(status=lease))
-        if result.rowcount != 1:
-            return None
-        payload = db.get(OutboxJob, job_id).payload
-        db.commit()
-        return job_id, task_name, lease, payload
+    def claim_transaction():
+        with SessionLocal() as db, db.begin():
+            claimed = claim_next(db, (TASK_NAME, TRIAGE_TASK_NAME, QA_TASK_NAME))
+            if claimed:
+                worker_event(db, "lease_acquired", claimed[0], claimed[3], status="running")
+            return claimed
+
+    return retry_database_transaction(claim_transaction)
 
 
 def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
     for _ in range(4):
         with SessionLocal() as db:
-            job = db.get(OutboxJob, job_id)
-            if not job or job.status != lease:
+            job = lock_job(db, job_id, lease)
+            if not job:
                 return
             state = get_state(db)
             doc = state["evidenceDocumentsById"].get(document_id)
@@ -281,9 +275,15 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
             reason_codes = list(dict.fromkeys(result.get("reasonCodes") or []))
             if result.get("unreadablePages") and "OCR_TEXT_EMPTY" not in reason_codes:
                 reason_codes.append("OCR_TEXT_EMPTY")
-            needs_review = bool(result.get("error") or result.get("unreadablePages") or mismatch or suspicious or low_conf)
+            sections = result.get("sections", [])
+            needs_review = bool(
+                result.get("error") or result.get("unreadablePages") or mismatch or suspicious
+                or (low_conf and len(sections) <= 1)
+            )
+            classification_review = any(section.get("lowConfidenceFallback") for section in sections)
             facts = {
-                "provider": result.get("provider", settings.intake_provider), "status": "needs-review" if needs_review else "indexed",
+                "provider": result.get("provider", settings.intake_provider),
+                "status": "needs-review" if needs_review or classification_review else "indexed",
                 "finishedAt": now,
             }
             for key in ("summary", "error", "retryable", "aiUnavailable", "reasonCodes", "lowConfidenceFallback", "classificationSource"):
@@ -307,9 +307,9 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
                   aiContentStatus=result.get("aiContentStatus", "eligible"),
                   pageCount=result.get("pageCount", 0), classifiedPageCount=result.get("readablePages", 0),
                   unreadablePageCount=result.get("unreadablePages", 0), syntheticExcerpts=excerpts,
-                  sections=result.get("sections", []), quality=result.get("quality", {}),
+                  sections=sections, quality=result.get("quality", {}),
                   extractedData=result.get("extractedData", {}),
-                  classificationStatus="needs-human-review" if needs_review else "indexed")
+                  classificationStatus="needs-human-review" if needs_review or classification_review else "indexed")
             issue_id = f"issue-{document_id}-processing"
             issues = state["intakeExceptionsById"]
             if needs_review:
@@ -333,8 +333,17 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
                 touch(issues[issue_id], now, status="resolved", resolution="Document successfully reprocessed.")
 
             # Generate granular segment-level exceptions for multi-document eFolders
-            for sec in result.get("sections", []):
+            for sec in sections:
                 sec_id = sec.get("sectionId", "")
+                if sec.get("lowConfidenceFallback") and len(sections) > 1:
+                    sec_issue_id = f"issue-{document_id}-{sec_id}-classification"
+                    issues[sec_issue_id] = {
+                        **record(sec_issue_id, now), "esrId": esr["id"], "documentId": document_id,
+                        "title": "Document section requires classification review", "status": "open",
+                        "sourceReference": doc["sourceReference"], "kind": "metadata-incomplete",
+                        "reasonCode": "LOW_CONFIDENCE_FALLBACK",
+                        "detail": f"Confirm the category of the report starting on page {sec['startPage']}.",
+                    }
                 if sec.get("isDuplicate"):
                     sec_issue_id = f"issue-{document_id}-{sec_id}-duplicate"
                     issues[sec_issue_id] = {
@@ -378,10 +387,59 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
                 continue
             changed = db.execute(update(OutboxJob).where(OutboxJob.id == job_id, OutboxJob.status == lease)
                                  .values(status="failed" if result.get("retryable") else "completed"))
-            if changed.rowcount == 1:
+            if changed.rowcount == 1 and lease_active(lease):
+                worker_event(db, "document_job_finished", job_id, job.payload or {},
+                             status="failed" if result.get("retryable") else "completed")
                 db.commit()
             return
     logger.warning("Intake processing result will retry after the job lease expires.")
+
+
+def finish_summary_refresh(job_id: str, lease: str, result: dict | None) -> None:
+    from app.services.qa_rules import invalidate_stale_qa_reviews
+    from app.services.triage import invalidate_stale_triage_plans
+
+    for _ in range(4):
+        with SessionLocal() as db:
+            job = lock_job(db, job_id, lease)
+            if not job:
+                return
+            payload = job.payload
+            esr_id, document_id = payload["esrId"], payload["documentId"]
+            state = get_state(db, initialize=False)
+            doc = state["evidenceDocumentsById"].get(document_id)
+            if not doc or not background_job_authorized(db, payload, esr_id) or not publication_allowed():
+                status = "blocked"
+            elif result is None:
+                status = "failed"
+            else:
+                try:
+                    verified_original(db, document_id, esr_id, payload["sha256"], doc=doc, disclosure=True)
+                except SecurityRejection:
+                    status = "blocked"
+                else:
+                    now = timestamp()
+                    processing = {**doc["processing"], "finishedAt": now}
+                    processing.update({key: result[key] for key in (
+                        "summary", "provider", "aiUnavailable", "retryable", "classificationSource",
+                    )})
+                    touch(doc, now, processing=processing, sections=result["sections"],
+                          category=result["category"], classificationSource=result["classificationSource"])
+                    note = "Intake evidence summary was refreshed."
+                    invalidate_stale_triage_plans(state, esr_id, now, note)
+                    invalidate_stale_qa_reviews(state, esr_id, now, note, affected_doc_ids={document_id})
+                    try:
+                        save_state(db, state, esr_id)
+                    except HTTPException as exc:
+                        if exc.status_code != 409:
+                            raise
+                        continue
+                    status = "completed"
+            if lease_active(lease):
+                job.status = status
+                worker_event(db, "document_summary_refreshed", job_id, payload, status=status)
+                db.commit()
+            return
 
 
 def background_job_authorized(db: Session, payload: dict, esr_id: str) -> bool:
@@ -458,7 +516,7 @@ def enqueue_triage_job(db: Session, esr_id: str, *, actor_id: str, force: bool =
 def finish_triage_job(job_id: str, lease: str, esr_id: str, *, force: bool = False) -> None:
     from copy import deepcopy
 
-    from app.services.triage_pipeline import run_triage_pipeline_for_state
+    from app.services.triage_pipeline import run_triage_pipeline_for_state, triage_ai_attempted
     from app.services.triage_store import (
         compute_current_esr_digest,
         esr_triage_lock,
@@ -474,8 +532,8 @@ def finish_triage_job(job_id: str, lease: str, esr_id: str, *, force: bool = Fal
         triage_job_id = ""
         for _ in range(4):
             with SessionLocal() as db:
-                job = db.get(OutboxJob, job_id)
-                if not job or job.status != lease:
+                job = lock_job(db, job_id, lease)
+                if not job:
                     return
                 state = get_state(db)
                 esr = state["esrsById"].get(esr_id)
@@ -491,7 +549,7 @@ def finish_triage_job(job_id: str, lease: str, esr_id: str, *, force: bool = Fal
                     and existing_proc.get("status") == "completed"
                     and existing_dossier
                     and existing_dossier.get("sourceDigest") == expected_digest
-                    and (not external_provider_configured() or existing_dossier.get("aiAttempted"))
+                    and (not external_provider_configured() or triage_ai_attempted(esr, existing_dossier))
                 ):
                     job.status = "completed"
                     db.commit()
@@ -509,12 +567,15 @@ def finish_triage_job(job_id: str, lease: str, esr_id: str, *, force: bool = Fal
                         raise
                     db.rollback()
 
+        else:
+            return
+
         # Step 2: Run Stage 2 NLP + Search + Rules + LLM ONCE outside DB write lock
         with SessionLocal() as db:
-            job = db.get(OutboxJob, job_id)
+            job = lock_job(db, job_id, lease)
             payload = dict(job.payload or {}) if job else {}
-            if not job or job.status != lease or not background_job_authorized(db, payload, esr_id):
-                if job and job.status == lease:
+            if not job or not background_job_authorized(db, payload, esr_id):
+                if job:
                     job.status = "blocked"
                     db.commit()
                 return
@@ -528,8 +589,8 @@ def finish_triage_job(job_id: str, lease: str, esr_id: str, *, force: bool = Fal
         except Exception as exc:
             logger.warning("Stage 2 triage job failed (%s).", type(exc).__name__)
             with SessionLocal() as db:
-                job = db.get(OutboxJob, job_id)
-                if not job or job.status != lease:
+                job = lock_job(db, job_id, lease)
+                if not job:
                     return
                 payload = dict(job.payload or {})
                 if not worker_evidence_allowed(db, payload, esr_id) or not publication_allowed():
@@ -571,11 +632,11 @@ def finish_triage_job(job_id: str, lease: str, esr_id: str, *, force: bool = Fal
         # Step 3: Atomic merge onto latest snapshot state (checks evidence version unchanged; never re-runs LLM)
         for _ in range(5):
             with SessionLocal() as db:
-                job = db.get(OutboxJob, job_id)
-                if not job or job.status != lease:
+                job = lock_job(db, job_id, lease)
+                if not job:
                     return
                 payload = dict(job.payload or {})
-                if not worker_evidence_allowed(db, payload, esr_id):
+                if not worker_evidence_allowed(db, payload, esr_id) or not publication_allowed():
                     job.status = "blocked"
                     if triage_job_id:
                         finalize_triage_job(db, triage_job_id, "blocked", last_error="Authorization revoked before result persistence.")
@@ -628,7 +689,8 @@ def finish_triage_job(job_id: str, lease: str, esr_id: str, *, force: bool = Fal
                     continue
                 changed = db.execute(update(OutboxJob).where(OutboxJob.id == job_id, OutboxJob.status == lease)
                                      .values(status="completed"))
-                if changed.rowcount == 1:
+                if changed.rowcount == 1 and lease_active(lease):
+                    worker_event(db, "triage_job_finished", job_id, payload, status="completed")
                     db.commit()
                 return
 
@@ -638,7 +700,6 @@ def process_next_job() -> bool:
     if not claimed:
         return False
     job_id, task_name, lease, payload = claimed
-    from app.core.config import settings
     esr_id = str(payload.get("esrId") or "")
     if task_name == QA_TASK_NAME:
         with SessionLocal() as db:
@@ -670,26 +731,37 @@ def process_next_job() -> bool:
                 authorized = False
     if not authorized:
         with SessionLocal() as db:
-            db.execute(update(OutboxJob).where(OutboxJob.id == job_id, OutboxJob.status == lease)
-                       .values(status="blocked"))
-            db.commit()
+            job = lock_job(db, job_id, lease)
+            if job:
+                job.status = "blocked"
+                worker_event(db, "job_authorization_denied", job_id, payload, status="blocked")
+                db.commit()
         from app.security.authentication_events import auth_event
         auth_event("background_job_authorization_denied", "job_authority_missing_or_revoked",
                    str(actor_id) if actor_id else None, outcome="failure")
         return True
+    from app.security.privacy_model import (
+        model_case_allowed,
+        model_privacy_scope,
+        practice_triage_summary_allowed,
+    )
+
+    case = (state.get("esrsById") or {}).get(esr_id) or {}
+    practice_only = task_name == TRIAGE_TASK_NAME and practice_triage_summary_allowed(case)
     operation = {
         TASK_NAME: "intake.extract_document",
         TRIAGE_TASK_NAME: "triage.prepare_dossier",
         QA_TASK_NAME: "qa.audit_report",
     }[task_name]
+    if practice_only:
+        operation = "triage.summarize_practice"
 
     def still_authorized() -> bool:
         from app.security.authorization import staff_workspace_snapshot
-        from app.security.privacy_model import model_case_allowed
 
         with SessionLocal() as db:
             job = db.get(OutboxJob, job_id)
-            if job is None or job.status != lease or int(time.time()) >= int(lease.removeprefix("run:")):
+            if job is None or job.status != lease or not lease_active(lease):
                 return False
             latest_payload = job.payload or {}
             if latest_payload != payload or not background_job_authorized(db, latest_payload, esr_id):
@@ -700,7 +772,12 @@ def process_next_job() -> bool:
             if latest_org is None or latest_org.organization_id != organization:
                 return False
             required = COMMON_PERMISSIONS | {OPERATIONS[operation].permission}
-            if not required <= permissions or not model_case_allowed(state, esr_id):
+            if not required <= permissions:
+                return False
+            latest_case = (state.get("esrsById") or {}).get(esr_id) or {}
+            if practice_only and not practice_triage_summary_allowed(latest_case):
+                return False
+            if not practice_only and not model_case_allowed(state, esr_id):
                 return False
             if evidence_context_version(state, esr_id) != source_version:
                 return False
@@ -715,15 +792,12 @@ def process_next_job() -> bool:
                     verified_original(db, payload["documentId"], esr_id, payload["sha256"],
                                       doc=doc, disclosure=True)
                 else:
-                    return worker_evidence_allowed(db, latest_payload, esr_id, disclosure=True)
+                    return worker_evidence_allowed(db, latest_payload, esr_id, disclosure=not practice_only)
                 return True
             except SecurityRejection as exc:
                 logger.warning("Document security blocked model disclosure (%s).", exc.reason)
                 return False
 
-    from app.security.privacy_model import model_case_allowed, model_privacy_scope
-
-    case = (state.get("esrsById") or {}).get(esr_id) or {}
     veteran = (state.get("veteransById") or {}).get(case.get("veteranId")) or {}
     doc = (state.get("evidenceDocumentsById") or {}).get(payload.get("documentId")) or {}
     local_only = not model_case_allowed(state, esr_id) or (doc.get("security") or {}).get("syntheticOnly")
@@ -732,10 +806,20 @@ def process_next_job() -> bool:
         organization=organization, evidence_version=source_version,
         authorized=still_authorized, lease=lease,
     ), model_privacy_scope(str(actor_id), state):
-        _run_authorized_job(
-            job_id, task_name, lease, payload, original, veteran.get("displayName"),
-            local_only=bool(local_only),
-        )
+        if task_name == TASK_NAME and payload.get("summaryOnly"):
+            result = None
+            if not local_only and external_provider_configured():
+                pages = {page["page"]: page["text"] for page in doc["processing"]["allPages"]}
+                try:
+                    result = retry_ai_summaries_for_document(doc, pages)
+                except DocumentProcessingError:
+                    pass
+            finish_summary_refresh(job_id, lease, result)
+        else:
+            _run_authorized_job(
+                job_id, task_name, lease, payload, original, veteran.get("displayName"),
+                local_only=bool(local_only),
+            )
     return True
 
 
@@ -879,6 +963,7 @@ def apply_intake_command(state: dict, action: str, args: list, actor: str) -> di
             section = next((item for item in sections if item.get("sectionId") == section_id), None)
             if section is None:
                 raise PublicError(404, "Document section not found.")
+            was_low_confidence = section.get("lowConfidenceFallback")
             section.update(
                 category=new_category,
                 userReclassified=True,
@@ -897,6 +982,25 @@ def apply_intake_command(state: dict, action: str, args: list, actor: str) -> di
             for k, issue in list(state["intakeExceptionsById"].items()):
                 if issue.get("documentId") == doc_id and section_id in k and issue["status"] == "open":
                     touch(issue, now, status="resolved", resolution=f"Category confirmed as {new_category} by staff.")
+            processing = doc.get("processing") or {}
+            if len(sections) == 1 and processing.get("reasonCodes") == ["LOW_CONFIDENCE_FALLBACK"]:
+                issue = state["intakeExceptionsById"].get(f"issue-{doc_id}-processing")
+                if issue and issue.get("reasonCode") == "LOW_CONFIDENCE_FALLBACK":
+                    touch(issue, now, status="resolved", resolution="Category confirmed by staff.")
+            if (
+                was_low_confidence
+                and not any(item.get("lowConfidenceFallback") for item in sections)
+                and not any(
+                    item.get("documentId") == doc_id and item["status"] == "open"
+                    for item in state["intakeExceptionsById"].values()
+                )
+            ):
+                processing.update(lowConfidenceFallback=False, status="indexed")
+                processing["reasonCodes"] = [
+                    code for code in processing.get("reasonCodes", [])
+                    if code != "LOW_CONFIDENCE_FALLBACK"
+                ]
+                doc["classificationStatus"] = "indexed"
         else:
             if len(sections) == 1:
                 sections[0].update(

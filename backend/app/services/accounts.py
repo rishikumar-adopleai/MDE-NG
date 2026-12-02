@@ -11,6 +11,8 @@ from typing import Literal
 from uuid import uuid4
 
 from app.core.config import settings
+from app.security.audit.schema import new_event
+from app.security.audit.storage import append_account, install_account_ledger
 from app.security.authentication_events import auth_event
 from app.security.errors import PublicError
 from app.security.password_policy import (
@@ -108,6 +110,7 @@ def initialize_accounts(*, migrate_legacy: bool = False) -> None:
                      for permission in LEGACY_ROLE_PERMISSIONS[legacy_role]],
                 )
             db.execute("PRAGMA user_version = 2")
+            install_account_ledger(db)
             db.commit()
             return
         if version != 0:
@@ -180,6 +183,7 @@ def initialize_accounts(*, migrate_legacy: bool = False) -> None:
                      for permission in LEGACY_ROLE_PERMISSIONS[legacy_role]],
                 )
         db.execute("PRAGMA user_version = 2")
+        install_account_ledger(db)
         db.commit()
 
 
@@ -259,6 +263,9 @@ def create_account(email: str, password: str, *, role: str = "staff") -> str:
                     "INSERT INTO account_permissions (account_id, permission, granted_at) VALUES (?, ?, ?)",
                     [(account_id, permission, now) for permission in role_defaults],
                 )
+        append_account(db, new_event(
+            "administration.account", "account_created", resource=account_id, resulting_state=role,
+        ))
     auth_event("account_created", "account_provisioned", account_id)
     return account_id
 
@@ -307,6 +314,9 @@ def grant_account_permissions(token: str, target_id: str, permissions: set[str])
         ).fetchone()
         if target is None or target["role"] != "staff":
             raise PublicError(404, "Staff account not found.")
+        previous = {row[0] for row in db.execute(
+            "SELECT permission FROM account_permissions WHERE account_id = ?", (target_id,)
+        )}
         db.execute("DELETE FROM account_permissions WHERE account_id = ?", (target_id,))
         now = int(time())
         db.executemany(
@@ -315,6 +325,12 @@ def grant_account_permissions(token: str, target_id: str, permissions: set[str])
             [(target_id, item, actor["id"], now) for item in sorted(permissions)],
         )
         _invalidate_account_sessions(db, target_id)
+        append_account(db, new_event(
+            "administration.account", "permissions_replaced", actor=actor["id"], role="admin",
+            resource=target_id, count=len(previous ^ permissions),
+            permissions_granted=sorted(permissions - previous),
+            permissions_revoked=sorted(previous - permissions),
+        ))
     auth_event("staff_permissions_changed", "administrator_updated_permissions", actor["id"])
 
 
@@ -366,7 +382,8 @@ def _idle_cutoff(now: int) -> int:
     return now - settings.auth_session_idle_timeout_seconds
 
 
-def create_session(account_id: str, previous_token: str | None, *, expected_epoch: int = 0) -> str:
+def create_session(account_id: str, previous_token: str | None, *, expected_epoch: int = 0,
+                   login: bool = False) -> str:
     token = secrets.token_urlsafe(32)
     previous = _token_digest(previous_token)
     rotated = 0
@@ -396,6 +413,10 @@ def create_session(account_id: str, previous_token: str | None, *, expected_epoc
             (_token_digest(token), account_id, now + settings.session_lifetime_seconds, now, now),
         )
         db.execute("UPDATE accounts SET last_authenticated_at = ? WHERE id = ?", (now, account_id))
+        append_account(db, new_event(
+            "authentication.session", "login_succeeded" if login else "session_created",
+            actor=account_id, role=account["role"], count=len(evicted) + rotated,
+        ))
     if evicted:
         auth_event("session_limit_enforced", "oldest_session_revoked", account_id)
     if rotated:
@@ -436,6 +457,11 @@ def session_account(token: str) -> sqlite3.Row | None:
                 "AND (expires_at <= ? OR last_activity_at <= ?)",
                 (digest, now, _idle_cutoff(now)),
             ).rowcount
+            if expired:
+                append_account(db, new_event(
+                    "authentication.session", "session_expired", actor=account["id"],
+                    role=account["role"], resulting_state="expired",
+                ))
         if expired:
             reason = "absolute_timeout" if account["expires_at"] <= now else "idle_timeout"
             auth_event("session_expired", reason, account["id"], outcome="failure")
@@ -470,14 +496,22 @@ def revoke_session(token: str, account_id: str) -> None:
             "DELETE FROM sessions WHERE token_hash = ? AND account_id = ?",
             (_token_digest(token), account_id),
         ).rowcount
+        if changed:
+            append_account(db, new_event(
+                "authentication.session", "logout", actor=account_id, resulting_state="revoked",
+            ))
     if changed:
         auth_event("session_revoked", "current_session_logout", account_id)
 
 
 def revoke_all_sessions(token: str) -> None:
     with _write() as db:
-        account_id = _require_session(db, _token_digest(token), int(time()))["id"]
+        actor = _require_session(db, _token_digest(token), int(time()))
+        account_id = actor["id"]
         _invalidate_account_sessions(db, account_id)
+        append_account(db, new_event(
+            "authentication.session", "logout_all", actor=account_id, role=actor["role"],
+        ))
     auth_event("all_sessions_revoked", "account_requested_logout", account_id)
 
 
@@ -507,6 +541,10 @@ def change_password(token: str, current: str, replacement: str) -> None:
             (salt, verifier, CURRENT_PASSWORD_VERSION, now, account_id),
         )
         _invalidate_account_sessions(db, account_id)
+        append_account(db, new_event(
+            "administration.account", "password_changed", actor=account_id,
+            role=current_session["role"], resulting_state="sessions_revoked",
+        ))
     auth_event("password_changed", "current_password_verified", account_id)
     auth_event("all_sessions_revoked", "password_changed", account_id)
 
@@ -540,6 +578,17 @@ def update_account(token: str, target_id: str, *, active: bool | None, role: str
                     [(target_id, permission, actor["id"], int(time())) for permission in defaults],
                 )
             _invalidate_account_sessions(db, target_id)
+        if state_changed:
+            append_account(db, new_event(
+                "administration.account", "account_status_changed", actor=actor["id"],
+                role="admin", resource=target_id, previous_state="inactive" if active else "active",
+                resulting_state="active" if active else "inactive",
+            ))
+        if role_changed:
+            append_account(db, new_event(
+                "administration.account", "account_role_changed", actor=actor["id"],
+                role="admin", resource=target_id, previous_state=target["role"], resulting_state=role,
+            ))
     if state_changed:
         event = "account_reactivated" if active else "account_disabled"
         auth_event(event, "administrator_updated_status", actor["id"])

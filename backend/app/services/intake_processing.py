@@ -16,7 +16,8 @@ from app.core.config import settings
 from app.security.ai.content import EVIDENCE_INSTRUCTIONS, output_json, suspicious_evidence
 from app.security.ai.runtime import AIPolicyDenied, active_execution, event, external_provider_configured
 from app.security.documents.binary import inspect_binary
-from app.security.documents.policy import MAX_FILE_BYTES, MAX_PAGES, parse_xml
+from app.security.documents.policy import MAX_FILE_BYTES as MAX_FILE_BYTES
+from app.security.documents.policy import MAX_PAGES, parse_xml
 from app.security.errors import SecurityRejection
 from app.services.agent_prompts import (
     STAGE1_INTAKE_CLASSIFIER_PROMPT,
@@ -349,9 +350,9 @@ _STRUCTURAL_LAB_TABLE_RE = re.compile(
     re.I,
 )
 _HEADER_DATE_RE = re.compile(
-    r"(?:(?:date(?:\s+of\s+(?:service|visit|exam|collection|discharge|report))?|dos|service\s+date|visit\s+date|exam\s+date)\s*[:=#]?\s*"
-    r"(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4}|[A-Z][a-z]{2,8}\s+\d{1,2},\s+\d{4}))"
-    r"|\b(\d{4}-\d{2}-\d{2})\b",
+    r"\b(?:date(?:\s+of\s+(?:service|visit|exam|collection|discharge|report))?|dos|"
+    r"service\s+date|visit\s+date|exam\s+date)\s*[:=#]?\s*"
+    r"(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4}|[A-Z][a-z]{2,8}\s+\d{1,2},\s+\d{4})",
     re.I,
 )
 _ICD10_RE = re.compile(r"\b(?:ICD[-\s]?10(?:-CM)?\s*[:#]?\s*)?([A-TV-Z][0-9][0-9AB]\.[0-9A-TV-Z]{1,4})\b")
@@ -400,7 +401,6 @@ def _classify_header_and_forms(sample: list[dict]) -> tuple[str, bool, bool]:
 def build_fallback_fact_card(
     title: str,
     pages: dict[int, str],
-    sections: list[dict],
     lab_panels: list[dict],
     citation_pages: list[int],
 ) -> str:
@@ -420,7 +420,7 @@ def build_fallback_fact_card(
     # 2. Service Date(s)
     dates: list[str] = []
     for m in _HEADER_DATE_RE.finditer(combined[:4000]):
-        val = (m.group(1) or m.group(2) or "").strip()
+        val = m.group(1)
         if val and val not in dates:
             dates.append(val)
         if len(dates) >= 3:
@@ -465,7 +465,7 @@ def build_fallback_fact_card(
     parts = [f"Form/Title: {form_title}"]
     parts.append(f"Service Date(s): {', '.join(dates)}" if dates else "Service Date(s): Not stated")
     parts.append(f"Codes: {', '.join(codes)}" if codes else "Codes: None detected")
-    parts.append(f"Abnormal Labs: {', '.join(abnormal_labs)}" if abnormal_labs else "Abnormal Labs: None")
+    parts.append(f"Abnormal Labs: {', '.join(abnormal_labs)}" if abnormal_labs else "Abnormal Labs: None detected")
     parts.append(f"Pages: {page_label}")
     return " · ".join(parts)
 
@@ -477,7 +477,7 @@ def local_suggest(sample: list[dict]) -> ReviewSuggestion:
     if sample:
         first_lines = [ln.strip() for ln in str(sample[0].get("text") or "").splitlines() if ln.strip()]
         title = first_lines[0][:80] if first_lines else ""
-    summary = build_fallback_fact_card(title, pages_dict, [], [], [p["page"] for p in sample[:3]])
+    summary = build_fallback_fact_card(title, pages_dict, [], [p["page"] for p in sample[:3]])
     return ReviewSuggestion(
         category=category,
         summary=summary,
@@ -525,7 +525,8 @@ class AgenticModelRouter:
 
     def _has_azure(self) -> bool:
         return bool(
-            settings.azure_openai_endpoint.strip()
+            settings.intake_provider in {"local", "azure-openai"}
+            and settings.azure_openai_endpoint.strip()
             and settings.azure_openai_api_key
             and settings.azure_openai_api_key.get_secret_value().strip()
         )
@@ -1032,6 +1033,7 @@ def detect_sections(
     )
 
     was_unreadable = len(clean(pages[min_page])) < 10
+    prior_mismatch = check_claimant_match([{"text": pages[min_page]}], expected_claimant)
     current_cat = overall_cat
     first_form_m = FORM_HEADER_ID_RE.search(pages.get(min_page, "")[:450])
     current_form_id = first_form_m.group(0).lower() if first_form_m else ""
@@ -1049,6 +1051,7 @@ def detect_sections(
             boundaries.append(p)
             current_cat = classify_page_text(text, filename)
             was_unreadable = is_unreadable
+            prior_mismatch = check_claimant_match([{"text": text}], expected_claimant)
             continue
 
         if is_continuous_form:
@@ -1064,12 +1067,15 @@ def detect_sections(
         page_cat = classify_page_text(text, filename)
 
         if conservative_offline:
+            claimant_match = check_claimant_match([{"text": text}], expected_claimant)
+            identity_changed = claimant_match != prior_mismatch
+            prior_mismatch = claimant_match
             page_one_reset = bool(PAGE_ONE_RESET_RE.search(top_lines_text))
             form_m = FORM_HEADER_ID_RE.search(top_lines_text)
             next_form_id = form_m.group(0).lower() if form_m else ""
             new_form_reset = bool(next_form_id and next_form_id != current_form_id)
             letterhead_reset = bool(LETTERHEAD_RESET_RE.search(first_line_lower) and page_cat != "other" and page_cat != current_cat)
-            if has_standalone_header or page_one_reset or new_form_reset or letterhead_reset:
+            if identity_changed or has_standalone_header or page_one_reset or new_form_reset or letterhead_reset:
                 boundaries.append(p)
                 current_cat = page_cat
                 if next_form_id:
@@ -1114,6 +1120,11 @@ def check_claimant_match(sample: list[dict], expected_claimant: str | None) -> s
     if not expected_claimant or expected_claimant.lower() in ("claimant not provided", "synthetic intake claimant", "intake claimant"):
         return "aligned"
     combined = " ".join(p.get("text", "").lower() for p in sample)
+    expected = expected_claimant.strip().lower()
+    if re.fullmatch(r"[a-z0-9-]*\d[a-z0-9-]*", expected):
+        identifiers = re.findall(r"\b(?:claimant|patient)\s+id\s*[:=]\s*([a-z0-9-]+)", combined)
+        if identifiers:
+            return "aligned" if all(identifier == expected for identifier in identifiers) else "mismatch"
     match = re.search(r"(?:patient|claimant|veteran|service member)(?:\s*name)?\s*[:=]\s*([A-Za-z]+,\s*[A-Za-z]+|[A-Za-z]+\s+[A-Za-z]+)", combined)
     if match:
         found_name = match.group(1).lower().strip()
@@ -1213,13 +1224,11 @@ CLASSIFICATION_PROMPT = PromptTemplate.from_template(STAGE1_LANGCHAIN_CLASSIFICA
 
 def _resolve_ai_classification_source() -> str:
     """Determine whether Primary AI or Secondary AI produced the last completion."""
-    audit = _global_model_router.get_last_audit() or {}
-    if audit.get("failoverTriggered") or audit.get("circuitState") == "secondary-only":
-        return "secondary_llm"
-    sec_model = (settings.secondary_llm_model or "").strip()
-    if sec_model and audit.get("provider") == sec_model and not _global_model_router._has_azure():
-        return "secondary_llm"
-    return "primary_llm"
+    audit = _global_model_router.get_last_audit()
+    return (
+        "primary_llm" if audit.get("structuredMode") == "azure-strict-json-schema"
+        else "secondary_llm"
+    )
 
 
 def retry_ai_summaries_for_document(doc: dict, pages: dict[int, str]) -> dict:
@@ -1243,10 +1252,12 @@ def retry_ai_summaries_for_document(doc: dict, pages: dict[int, str]) -> dict:
 
     doc_staff_verified = doc.get("classificationSource") == "staff_verified" or bool(doc.get("userReclassified"))
     ai_source = "primary_llm"
-    any_ai_failed = False
+    updated = False
+    if not pages or suspicious_evidence([{"text": text} for text in pages.values()]):
+        raise DocumentProcessingError("Document text requires staff review.")
 
     for sec in sections:
-        if sec.get("unreadable"):
+        if sec.get("unreadable") or sec.get("wrongPatient") or sec.get("isDuplicate"):
             sec["classificationSource"] = sec.get("classificationSource") or "deterministic_fallback"
             continue
         sec_pages = sec.get("pages") or list(range(int(sec.get("startPage", 1)), int(sec.get("endPage", 1)) + 1))
@@ -1256,6 +1267,7 @@ def retry_ai_summaries_for_document(doc: dict, pages: dict[int, str]) -> dict:
         is_staff_verified = sec.get("classificationSource") == "staff_verified" or bool(sec.get("userReclassified")) or (len(sections) == 1 and doc_staff_verified)
         try:
             suggestion = azure_suggest(sec_sample)
+            updated = True
             ai_source = _resolve_ai_classification_source()
             sec["summary"] = suggestion.summary
             sec["citationPages"] = suggestion.citation_pages or sec_pages
@@ -1269,14 +1281,12 @@ def retry_ai_summaries_for_document(doc: dict, pages: dict[int, str]) -> dict:
                     new_cat = "hospital-surgical"
                 sec["category"] = new_cat
                 sec["classificationSource"] = ai_source
-                sec["reasonCodes"] = []
-                sec["lowConfidenceFallback"] = False
                 sec["confidence"] = 96 if new_cat != "other" else 75
-        except DocumentProcessingError:
-            any_ai_failed = True
+        except DocumentProcessingError as exc:
+            raise DocumentProcessingError("AI summary could not be refreshed.") from exc
 
-    if any_ai_failed:
-        raise DocumentProcessingError("AI summary retry failed; all configured LLM providers are currently unavailable.")
+    if not updated:
+        raise DocumentProcessingError("No readable section is available for summary refresh.")
 
     if len(sections) == 1:
         overall_summary = sections[0].get("summary", doc.get("processing", {}).get("summary", ""))
@@ -1455,7 +1465,7 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
             sec_source = "deterministic_fallback" if (prov == "local" or ai_unavail) else _resolve_ai_classification_source()
             sec["classificationSource"] = sec_source
 
-            header_cat, header_low_conf, admin_other = _classify_header_and_forms(sec_sample)
+            _, header_low_conf, admin_other = _classify_header_and_forms(sec_sample)
             title_l = sec["title"].lower()
             if "esr intake cover" in title_l or "esr" in title_l:
                 category = "examination-requests"
@@ -1588,7 +1598,6 @@ def node_extract_structured_lab(state: IntakeWorkflowState) -> dict:
                 sec["summary"] = build_fallback_fact_card(
                     sec.get("title") or filename,
                     sec_pages_map,
-                    [sec],
                     (sec.get("extractedData") or {}).get("labPanels", []),
                     sec.get("citationPages", []),
                 )
@@ -1598,7 +1607,6 @@ def node_extract_structured_lab(state: IntakeWorkflowState) -> dict:
             updates["summary"] = build_fallback_fact_card(
                 filename,
                 pages,
-                sections,
                 all_lab_panels,
                 state.get("citation_pages", []),
             )
@@ -1609,7 +1617,6 @@ def node_validate_quality(state: IntakeWorkflowState) -> dict:
     pages = state.get("pages", {})
     sections = state.get("sections", [])
     expected_claimant = state.get("expected_claimant")
-    filename = state.get("filename", "")
 
     seen_hashes = {}
     total_unreadable = 0

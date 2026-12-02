@@ -16,6 +16,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.config import Settings
 from app.core.security import authenticate_request, cookie_security, validate_origin
+from app.security.audit.storage import observe
 from app.security.errors import SecurityRejection, http_error
 from app.security.policy import SAFE_METHODS, canonical_host, enforce_csrf, is_loopback, opaque_id
 from app.security.rate_limiter import RateLimiter
@@ -208,6 +209,8 @@ class RequestSecurityMiddleware:
                         f"max-age={self.config.hsts_max_age}"
                     )
                 self._log(scope, message["status"])
+                if is_api:
+                    await run_in_threadpool(self._audit_decision, scope, message["status"])
             await send(message)
 
         request = Request(scope)
@@ -374,6 +377,34 @@ class RequestSecurityMiddleware:
             if template in AI_ROUTES and request.method == "POST":
                 self.limiter.check("ai", actor, config.ai_rate_per_minute)
             self.limiter.check("mutation", actor, config.mutation_rate_per_minute)
+
+    @staticmethod
+    def _audit_decision(scope: Scope, status: int) -> None:
+        state = scope["state"]
+        reason = state.get("security_reason")
+        template = state["security_template"]
+        if template == "/api/auth/login" and status in {401, 429}:
+            kind, reason = "authentication.denied", "login_rejected" if status == 401 else "login_limited"
+        elif reason and reason.startswith(("document_", "archive_")) and status >= 400:
+            kind = "document.denied"
+        elif reason and reason.startswith("database_"):
+            kind = "database.failure"
+        elif status >= 400 and (state.get("workflow_operation") or (reason or "").startswith("qa_")):
+            kind, reason = "workflow.denied", reason or "workflow_rejected"
+        elif status in {401, 403} or reason == "case_access_denied":
+            kind, reason = "authorization.denied", reason or "access_denied"
+        elif status in {400, 413, 422, 429}:
+            kind, reason = "system.request_rejected", reason or "request_rejected"
+        else:
+            return
+        user = state.get("verified_user") or state.get("audit_verified_identity")
+        operation = state.get("workflow_operation") or (template.strip("/").replace("/", ".")
+                    .replace("{", "").replace("}", "").replace("-", "_"))
+        observe(
+            kind, operation[:120], actor=user.user_id if user else None,
+            role=user.role if user else None, anonymous=user is None,
+            reason=reason, count=status,
+        )
 
     @staticmethod
     def _log(scope: Scope, status: int, override: str | None = None) -> None:

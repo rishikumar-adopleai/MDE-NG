@@ -1,15 +1,14 @@
+import argparse
 import sqlite3
+from tempfile import gettempdir
 import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-def reset_workspace_data():
-    backend_root = Path(__file__).resolve().parent.parent
-    db_path = backend_root / "data" / "mde-ng-dev.sqlite3"
-
-    if not db_path.exists():
-        print(f"Database not found at {db_path}")
-        return
+def reset_workspace_data(db_path: Path):
+    db_path = db_path.resolve()
+    if not db_path.is_file() or not db_path.is_relative_to(Path(gettempdir()).resolve()):
+        raise ValueError("Provide an existing disposable workspace within the system temporary directory.")
 
     con = sqlite3.connect(str(db_path))
     cur = con.cursor()
@@ -65,4 +64,8 @@ def reset_workspace_data():
     print("Admin accounts, examiners, facilities, and DBQ templates are safely preserved.")
 
 if __name__ == "__main__":
-    reset_workspace_data()
+    parser = argparse.ArgumentParser(description="Reset an explicitly disposable synthetic workspace.")
+    parser.add_argument("--database", type=Path, required=True)
+    parser.add_argument("--confirm-disposable", action="store_true", required=True)
+    args = parser.parse_args()
+    reset_workspace_data(args.database)

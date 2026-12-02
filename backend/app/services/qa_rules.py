@@ -16,7 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Stage3Examiner, Stage3Facility
-from app.security.errors import PublicError
+from app.security.errors import PublicError, SecurityRejection
 from app.services.scheduling import is_license_valid_for_exam_date
 from app.services.va_dbq_catalog import requested_form_label
 from app.services.va_rules import RULES_VERSION
@@ -1209,9 +1209,9 @@ def check_independent_qa_reviewer(
     if actor_id in {x for x in (signer_actor, signer_examiner, performing_examiner) if x} or (
         actor_examiner_id and actor_examiner_id in {signer_examiner, performing_examiner}
     ):
-        from fastapi import HTTPException
-        raise PublicError(
+        raise SecurityRejection(
             403,
+            "qa_independence_denied",
             "Separation of duties: the examiner or clinician who performed or signed this report cannot act as its independent QA reviewer.",
         )
 
@@ -1237,7 +1237,10 @@ def enforce_backend_qa_approval(
     dbq = (state.get("dbqsById") or {}).get(review.get("dbqId") or "")
     version = (state.get("dbqVersionsById") or {}).get(review.get("versionId") or "")
     if not dbq or not version or dbq.get("signedVersionId") != version.get("id") or dbq.get("currentVersionId") != version.get("id"):
-        raise PublicError(422, "Only the exact locked, currently signed DBQ revision can be approved by QA.")
+        raise SecurityRejection(
+            422, "qa_revision_mismatch",
+            "Only the exact locked, currently signed DBQ revision can be approved by QA.",
+        )
 
     now = _now_iso()
     if review.get("isStale"):

@@ -58,6 +58,16 @@ OPERATIONS = MappingProxyType(
             180,
             "advisory-dossier",
         ),
+        "triage.summarize_practice": OperationPolicy(
+            "Medical Triage",
+            "triage:prepare",
+            frozenset({"triage_practice_summary"}),
+            1_024,
+            240,
+            3,
+            35,
+            "advisory-dossier",
+        ),
         "clinical.review_dbq": OperationPolicy(
             "Clinical Evaluation",
             "clinical:edit",
