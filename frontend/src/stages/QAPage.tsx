@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   ClipboardCheck,
   FileText,
@@ -46,12 +47,13 @@ function citationSources(
   });
 }
 
-function QASourceList({ sources, label, onOpenSource }: {
+function QASourceList({ sources, label, onOpenSource, inline = false }: {
   sources: QASource[];
   label: string;
   onOpenSource: (target: SourceTarget) => void;
+  inline?: boolean;
 }) {
-  return <ul className="qa-source-list" aria-label={label}>
+  return <ul className={inline ? 'qa-source-list qa-source-list-inline' : 'qa-source-list'} aria-label={label}>
     {sources.map(source => <li key={source.key}>
       <button type="button" className="qa-source-button" onClick={() => onOpenSource(source)}>
         <span className="qa-source-icon"><FileText size={16} aria-hidden="true" /></span>
@@ -143,6 +145,7 @@ function ReviewReport({
   const { state, runQAChecklist, runQAAudit, approveQAReview, addQAFinding } = useWorkspace();
   const { pending, feedback, execute } = useStageAction();
   const { review, dbq, current, fields } = detail;
+  const clinicianSummary = dbq.draftMedicalReview?.summary;
   const [section, setSection] = useState<'report' | 'checks' | 'findings'>('report');
   const [comparison, setComparison] = useState('');
   const [approvalNote, setApprovalNote] = useState('');
@@ -187,17 +190,18 @@ function ReviewReport({
   const aiNeedsManualOverride = Boolean(aiAudit && (['failed', 'partial'].includes(aiAudit.status ?? '') || aiAudit.manualReviewRequired));
   const quarantinedFiles = review.quarantinedPrivacyFiles ?? [];
   const isAuditing = review.qaProcessing?.status === 'processing' || pending;
+  const isReworkReference = Boolean(dbq.reworkSourceVersionId && !dbq.signedVersionId);
 
   // Trigger Stage 5 audit automatically when a locked review enters QA without full checks yet
   useEffect(() => {
     const sig = `${review.id}:${review.versionId}`;
-    if (autoAuditRequestedRef.current === sig) return;
+    if (isReworkReference || autoAuditRequestedRef.current === sig) return;
     const needsAudit = checks.length < 12 || !review.ruleVersion || review.isStale || checks.some(c => c.versionId !== review.versionId);
     if (needsAudit && review.qaProcessing?.status !== 'processing') {
       autoAuditRequestedRef.current = sig;
       void execute(() => runQAAudit(review.id, false));
     }
-  }, [review.id, review.versionId, review.ruleVersion, review.isStale, checks.length]);
+  }, [review.id, review.versionId, review.ruleVersion, review.isStale, checks.length, isReworkReference]);
 
   const approve = () => void execute(() => approveQAReview(review.id, approvalNote, manualAiConfirmed), result => {
     const value = result.value;
@@ -230,7 +234,7 @@ function ReviewReport({
           <span className="qa-source-icon"><Lock size={16} aria-hidden="true" /></span>
           <div>
             <h3>VA rules and clinical audit</h3>
-            <p>Signed revision {current.versionNumber} · Locked</p>
+            <p>{isReworkReference ? "Prior report reference · Clinician sign-off required" : `Signed revision ${current.versionNumber} · Locked`}</p>
           </div>
         </div>
         <div className="qa-audit-actions">
@@ -241,7 +245,7 @@ function ReviewReport({
           <button
             type="button"
             className="intake-secondary"
-            disabled={isAuditing}
+            disabled={isAuditing || isReworkReference}
             onClick={() => void execute(() => runQAAudit(review.id, true))}
           >
             <RefreshCw size={14} /> {isAuditing ? 'Auditing…' : 'Refresh QA audit'}
@@ -292,12 +296,12 @@ function ReviewReport({
     )}
 
     <nav className="intake-sections" aria-label="QA work sections">
-      <button type="button" aria-pressed={section === 'report'} onClick={() => setSection('report')}><FileText size={16} />Signed report</button>
+      <button type="button" aria-pressed={section === 'report'} onClick={() => setSection('report')}><FileText size={16} />{isReworkReference ? "Prior report" : "Signed report"}</button>
       <button type="button" aria-pressed={section === 'checks'} onClick={() => setSection('checks')}><ClipboardCheck size={16} />Checks <span>{checks.length}</span></button>
       <button type="button" aria-pressed={section === 'findings'} onClick={() => setSection('findings')}><ListChecks size={16} />Findings <span>{detail.findings.length}</span></button>
     </nav>
     {section === 'report' && <>
-      <StageBlock title="Signed revision" description={`${dbq.formType} · Report revision ${current.versionNumber} · ${dbq.catalogReference ? `Catalog revision ${dbq.catalogReference.revisionId}` : formVersionLabel(current.formVersion)}`}>
+      <StageBlock title={isReworkReference ? "Prior report reference" : "Signed revision"} description={`${dbq.formType} · Report revision ${current.versionNumber} · ${dbq.catalogReference ? `Catalog revision ${dbq.catalogReference.revisionId}` : formVersionLabel(current.formVersion)}`}>
         {dbq.localAttestation && <p className="stage-muted">{dbq.localAttestation.examinerName} · {dbq.localAttestation.credentials.join(', ')} · {dateLabel(dbq.localAttestation.at)}</p>}
         {detail.versions.length > 1 && <label className="intake-field">Compare with earlier revision<select value={comparison} onChange={event => setComparison(event.target.value)}><option value="">Current revision only</option>{detail.versions.filter(item => item.id !== current.id).map(item => <option key={item.id} value={item.id}>Revision {item.versionNumber}</option>)}</select></label>}
         <dl className="qa-signed-fields">{fields.map(field => (
@@ -312,16 +316,19 @@ function ReviewReport({
             )}
           </div>
         ))}</dl>
-        {Boolean((dbq as unknown as { draftMedicalReview?: { summary?: string } }).draftMedicalReview?.summary) && (
-          <details style={{ marginTop: 10 }}>
-            <summary>Stage 4 Clinician Medical Review Summary</summary>
-            <p style={{ marginTop: 6 }}>{(dbq as unknown as { draftMedicalReview?: { summary?: string } }).draftMedicalReview?.summary}</p>
+        {clinicianSummary && (
+          <details className="qa-clinician-summary">
+            <summary>
+              <span>Stage 4 Clinician Medical Review Summary</span>
+              <ChevronDown size={16} aria-hidden="true" />
+            </summary>
+            <div className="qa-clinician-summary-body"><p>{clinicianSummary}</p></div>
           </details>
         )}
       </StageBlock>
       <StageBlock title="Linked source evidence">
         {linkedSources.length > 0
-          ? <QASourceList sources={linkedSources} label="Linked source evidence" onOpenSource={onOpenSource} />
+          ? <QASourceList sources={linkedSources} label="Linked source evidence" onOpenSource={onOpenSource} inline />
           : <p className="stage-muted">No source documents are linked to this report.</p>}
       </StageBlock>
     </>}
@@ -351,8 +358,8 @@ function ReviewReport({
         </li>;
       })}</ul>}
       <StageActions>
-        <button type="button" className="intake-secondary" disabled={pending} onClick={() => void execute(() => runQAChecklist(review.id))}>Re-run rule checks</button>
-        <button type="button" className="intake-secondary" disabled={pending} onClick={() => void execute(() => runQAAudit(review.id, true))}>Run full rules + AI audit</button>
+        <button type="button" className="intake-secondary" disabled={pending || isReworkReference} onClick={() => void execute(() => runQAChecklist(review.id))}>Re-run rule checks</button>
+        <button type="button" className="intake-secondary" disabled={pending || isReworkReference} onClick={() => void execute(() => runQAAudit(review.id, true))}>Run full rules + AI audit</button>
       </StageActions>
     </StageBlock>}
     {section === 'findings' && <StageBlock title="Rule Findings, AI Warnings & Manual QA Notes">

@@ -11,6 +11,8 @@ export type WorkspaceRuntime = {
   authRequired: boolean;
   simulationEnabled: boolean;
   aiEnabled: boolean;
+  intakeDocumentReviewEnabled?: boolean;
+  stageReviewEnabled?: boolean;
   authRegistrationEnabled?: boolean;
   authPasswordMinLength?: number;
   authPasswordMaxLength?: number;
@@ -128,7 +130,7 @@ export const loadRuntime = async () => {
   runtimeMode = runtime.mode;
   return runtime;
 };
-export const loadWorkspace = () => request<WorkspacePayload>('/workspace');
+export const loadWorkspace = () => request<WorkspacePayload>('/workspace', undefined, 60000);
 export const loadCurrentIdentity = async () => {
   try { return await request<WorkspaceIdentity>('/auth/me'); }
   catch (error) {
@@ -206,7 +208,7 @@ export function generateStageReview(stage: StageKey, entityId: string, signal?: 
     method: 'POST',
     signal,
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ stage, entityId }),
+    body: JSON.stringify({ stage, entityId, allowLocal: true }),
   }, 120000);
 }
 
@@ -224,6 +226,14 @@ export function requestIntakeDocumentReview(esrId: string, signal: AbortSignal, 
 export function triggerTriagePrepare(esrId: string, force = false) {
   return request<{ ok: boolean; esrId: string; state: WorkspacePayload }>(
     `/triage/esrs/${encodeURIComponent(esrId)}/prepare?force=${force ? 'true' : 'false'}`,
+    { method: 'POST' },
+    120000,
+  );
+}
+
+export function triggerTriageRetryAi(esrId: string) {
+  return request<{ ok: boolean; esrId: string; state: WorkspacePayload }>(
+    `/triage/esrs/${encodeURIComponent(esrId)}/retry-ai`,
     { method: 'POST' },
     120000,
   );

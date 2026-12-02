@@ -15,6 +15,7 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 from app.security.authentication_events import auth_event
 from app.security.policy import canonical_host, canonical_origin
@@ -32,8 +33,24 @@ def backend_path(path: Path) -> Path:
 class Settings(BaseSettings):
     app_name: str = "MDE-NG API"
     app_env: Literal["dev", "prod"] = "dev"
-    database_url: str = ""
-    intake_provider: Literal["local", "azure-openai"] = "local"
+    database_url: str = Field(default="", repr=False)
+    db_pool_size: int = Field(default=5, ge=1, le=30)
+    db_max_overflow: int = Field(default=5, ge=0, le=30)
+    db_pool_timeout_seconds: int = Field(default=5, ge=1, le=60)
+    db_pool_recycle_seconds: int = Field(default=900, ge=60, le=3600)
+    db_connect_timeout_seconds: int = Field(default=5, ge=1, le=30)
+    db_statement_timeout_ms: int = Field(default=15000, ge=500, le=120000)
+    db_lock_timeout_ms: int = Field(default=3000, ge=100, le=30000)
+    db_idle_transaction_timeout_ms: int = Field(default=30000, ge=1000, le=120000)
+    db_migration_statement_timeout_ms: int = Field(default=120000, ge=1000, le=1800000)
+    intake_provider: Literal[
+        "local", "azure-openai", "openai-compatible", "secondary", "llm",
+    ] = "local"
+    ai_enabled: bool = True
+    ai_external_models_enabled: bool = True
+    ai_execution_timeout_seconds: int = Field(180, ge=1, le=180)
+    ai_max_model_calls: int = Field(24, ge=1, le=24)
+    ai_max_concurrent: int = Field(4, ge=1, le=16)
     document_scanner: Literal["disabled", "synthetic", "clamd"] = "disabled"
     document_legacy_synthetic: bool = False
     document_clamd_socket: Path | None = None
@@ -64,7 +81,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("SECONDARY_LLM_API_KEY", "LLM_API_KEY"),
     )
     node_binary: str = ""
-    jwt_secret: str = DEFAULT_SECRET
+    jwt_secret: str = Field(default=DEFAULT_SECRET, repr=False)
     jwt_issuer: str = ""
     jwt_audience: str = "mde-ng"
     auth_database_path: Path = DATA_ROOT / "mde-ng-accounts.sqlite3"
@@ -126,6 +143,28 @@ class Settings(BaseSettings):
     def csrf_signing_key(self) -> bytes | None:
         secret = self.auth_csrf_signing_secret
         return bytes.fromhex(secret.get_secret_value()) if secret is not None else None
+
+    @property
+    def has_azure_openai_config(self) -> bool:
+        return bool(
+            self.azure_openai_endpoint.strip()
+            and self.azure_openai_deployment.strip()
+            and self.azure_openai_api_key
+            and self.azure_openai_api_key.get_secret_value().strip()
+        )
+
+    @property
+    def has_secondary_llm_config(self) -> bool:
+        return bool(
+            self.secondary_llm_url.strip()
+            and self.secondary_llm_model.strip()
+            and self.secondary_llm_api_key
+            and self.secondary_llm_api_key.get_secret_value().strip()
+        )
+
+    @property
+    def external_llm_enabled(self) -> bool:
+        return self.ai_enabled and self.intake_provider != "local"
 
     @model_validator(mode="after")
     def configure_authentication(self):
@@ -256,9 +295,27 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "The Azure OpenAI Intake adapter is enabled for synthetic development only."
                 )
+        elif self.intake_provider != "local":
+            if self.app_env != "dev":
+                raise ValueError("External Intake providers are enabled for synthetic development only.")
+            endpoint = urlsplit(self.secondary_llm_url.strip())
+            if (
+                endpoint.scheme != "https"
+                or not endpoint.hostname
+                or endpoint.username
+                or endpoint.password
+                or endpoint.query
+                or endpoint.fragment
+                or endpoint.port not in (None, 443)
+                or not self.has_secondary_llm_config
+            ):
+                raise ValueError("Set an HTTPS secondary model URL, model, and API key.")
         if self.app_env == "dev":
             self.database_url = self.database_url or f"sqlite:///{DATA_ROOT / 'mde-ng-dev.sqlite3'}"
-            url = make_url(self.database_url)
+            try:
+                url = make_url(self.database_url)
+            except (ArgumentError, ValueError, TypeError):
+                raise ValueError("Invalid workspace database configuration.") from None
             if url.get_backend_name() != "sqlite":
                 raise ValueError("Development mode requires a SQLite DATABASE_URL.")
             database = url.database
@@ -295,8 +352,19 @@ class Settings(BaseSettings):
             ):
                 raise ValueError("Prod mode requires JWT_ISSUER and a dedicated JWT_SECRET.")
             self.auth_required = True
-            self.database_url = self.database_url.replace(
-                "postgresql://", "postgresql+psycopg://", 1
+            try:
+                url = make_url(self.database_url)
+            except (ArgumentError, ValueError, TypeError):
+                raise ValueError("Invalid PostgreSQL connection configuration.") from None
+            if (
+                not url.host or not url.database
+                or set(url.query) - {"sslmode", "sslrootcert"}
+                or url.query.get("sslmode", "verify-full") != "verify-full"
+                or not isinstance(url.query.get("sslrootcert", ""), str)
+            ):
+                raise ValueError("PostgreSQL requires an explicit host and verified TLS.")
+            self.database_url = url.set(drivername="postgresql+psycopg").render_as_string(
+                hide_password=False
             )
         return self
 

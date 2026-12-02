@@ -6,12 +6,13 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from starlette.exceptions import HTTPException
+from sqlalchemy.exc import SQLAlchemyError
 
-from app.api import auth, cases, health, intake, reports, stages, workspace
+from app.api import audit, auth, cases, health, intake, reports, stages, workspace
 from app.core.config import settings
 from app.core.database import Base, engine
 from app.security.authentication_events import auth_event, configure_security_logging
-from app.security.errors import http_error, validation_error
+from app.security.errors import database_error, http_error, validation_error
 from app.security.middleware import RequestSecurityMiddleware
 from app.security.rate_limiter import RateLimiter
 from app.security.request_context import MultipartLogFilter
@@ -35,7 +36,15 @@ async def lifespan(_app: FastAPI):
         return
 
     if engine.dialect.name == "sqlite":
-        Base.metadata.create_all(engine)
+        from sqlalchemy import inspect
+
+        from app.security.audit.storage import LEDGER_TABLES
+
+        with engine.begin() as connection:
+            existing = inspect(connection).has_table("workspace_snapshots")
+            tables = [table for table in Base.metadata.sorted_tables
+                      if not existing or table not in LEDGER_TABLES]
+            Base.metadata.create_all(connection, tables=tables)
 
     stopped = asyncio.Event()
     worker = asyncio.create_task(run_intake_worker(stopped))
@@ -75,6 +84,7 @@ def create_app() -> FastAPI:
     )
     routers = (
         health.router,
+        audit.router,
         auth.router,
         workspace.router,
         reports.router,
@@ -92,6 +102,7 @@ def create_app() -> FastAPI:
         RequestSecurityMiddleware, config=settings, routes=routes, limiter=app.state.request_limiter
     )
     app.add_exception_handler(HTTPException, http_error)
+    app.add_exception_handler(SQLAlchemyError, database_error)
     app.add_exception_handler(RequestValidationError, validation_error)
 
     @app.get("/", include_in_schema=False)

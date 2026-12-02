@@ -4,8 +4,6 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Callable
-from contextvars import ContextVar
 from typing import Any, Literal, TypedDict
 
 import httpx
@@ -15,8 +13,11 @@ from langgraph.graph import StateGraph, START, END
 from pydantic import BaseModel, ConfigDict
 
 from app.core.config import settings
+from app.security.ai.content import EVIDENCE_INSTRUCTIONS, output_json, suspicious_evidence
+from app.security.ai.runtime import AIPolicyDenied, active_execution, event, external_provider_configured
 from app.security.documents.binary import inspect_binary
-from app.security.documents.policy import MAX_FILE_BYTES, MAX_PAGES, parse_xml
+from app.security.documents.policy import MAX_FILE_BYTES as MAX_FILE_BYTES
+from app.security.documents.policy import MAX_PAGES, parse_xml
 from app.security.errors import SecurityRejection
 from app.services.agent_prompts import (
     STAGE1_INTAKE_CLASSIFIER_PROMPT,
@@ -148,40 +149,114 @@ class ModelDisclosureDenied(DocumentProcessingError):
     """A policy denial must not be retried or sent to a fallback provider."""
 
 
-model_disclosure_check: ContextVar[Callable[[], bool] | None] = ContextVar(
-    "model_disclosure_check", default=None,
-)
-
-
-def _require_model_disclosure() -> None:
-    if settings.intake_provider != "azure-openai":
-        raise ModelDisclosureDenied("External model access is disabled for this provider mode.")
-    check = model_disclosure_check.get()
-    if check is None or not check():
-        from app.security.authentication_events import auth_event
-
-        auth_event("privacy_model_input_denied", "model_authority_missing_or_changed", outcome="failure")
-        raise ModelDisclosureDenied("The current worker job is no longer authorized.")
+def _model_denial(exc: AIPolicyDenied) -> ModelDisclosureDenied:
+    try:
+        execution = active_execution()
+    except AIPolicyDenied:
+        event("ai_policy_denied", exc.reason)
+    else:
+        if execution.denial is None:
+            execution.denial = exc.reason
+            event("ai_policy_denied", exc.reason)
+    return ModelDisclosureDenied("AI processing was blocked by the execution policy.")
 
 
 def _private_model_input(url: str, purpose: str, sources: list[dict]) -> list[dict]:
     from app.security.privacy_model import PrivacyDisclosureDenied, prepare_model_input
 
-    _require_model_disclosure()
     try:
+        execution = active_execution(purpose)
+        execution.check()
+        # Check untrusted context before Layer 5 truncation can hide suspicious material.
+        if len(json.dumps(sources, ensure_ascii=False)) > execution.context.policy.max_input_chars:
+            execution.deny("ai_input_limit")
+        if suspicious_evidence(sources):
+            execution.deny("ai_suspicious_evidence")
         return prepare_model_input(url, settings.privacy_model_origins, purpose, sources)
+    except AIPolicyDenied as exc:
+        raise _model_denial(exc) from exc
     except PrivacyDisclosureDenied as exc:
-        raise ModelDisclosureDenied("External model disclosure was denied.") from exc
+        raise _model_denial(AIPolicyDenied("ai_privacy_input_denied")) from exc
 
 
 def _private_model_output(content: str) -> str:
     from app.security.privacy_model import PrivacyDisclosureDenied, protect_model_output
 
-    _require_model_disclosure()
     try:
+        execution = active_execution()
+        execution.check()
+        output_json(content, min(60_000, execution.context.policy.max_output_tokens * 14))
         return protect_model_output(content)
+    except AIPolicyDenied as exc:
+        raise _model_denial(exc) from exc
     except PrivacyDisclosureDenied as exc:
-        raise ModelDisclosureDenied("The model response could not be accepted.") from exc
+        raise _model_denial(AIPolicyDenied("ai_privacy_output_denied")) from exc
+
+
+def _bounded_post(url, *, json, headers, timeout, deadline):
+    # Read at most 256 KiB of the provider envelope before deserializing it.
+    with httpx.Client(
+        timeout=httpx.Timeout(timeout, connect=min(8.0, timeout)),
+        follow_redirects=False, trust_env=False,
+    ) as client, client.stream("POST", url, json=json, headers={
+        **headers, "Accept-Encoding": "identity",
+    }) as response:
+        if response.is_redirect:
+            raise AIPolicyDenied("ai_provider_redirect")
+        if response.headers.get("content-encoding", "identity").lower() != "identity":
+            raise AIPolicyDenied("ai_provider_encoding")
+        body = bytearray()
+        chunks = (response.content,) if response.is_stream_consumed else response.iter_raw()
+        for chunk in chunks:
+            if time.monotonic() >= deadline:
+                raise AIPolicyDenied("ai_deadline")
+            if len(body) + len(chunk) > 256 * 1024:
+                raise AIPolicyDenied("ai_provider_body_limit")
+            body.extend(chunk)
+        return httpx.Response(response.status_code, content=bytes(body), request=response.request)
+
+
+def _send_model(schema_name, publisher, url, *, payload, headers, timeout):
+    try:
+        execution = active_execution(schema_name)
+        deadline = execution.start_call(schema_name, publisher)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            execution.deny("ai_deadline")
+        return _bounded_post(
+            url, json=payload, headers=headers, timeout=min(timeout, remaining), deadline=deadline,
+        )
+    except AIPolicyDenied as exc:
+        raise _model_denial(exc) from exc
+
+
+def _limit_output_tokens(schema_name: str, max_tokens: int) -> int:
+    return min(max(1, max_tokens), active_execution(schema_name).context.policy.max_output_tokens)
+
+
+def _provider_choice(response) -> dict:
+    if 400 <= response.status_code < 500 and response.status_code not in (408, 429):
+        raise _model_denial(AIPolicyDenied("ai_provider_request_rejected"))
+    response.raise_for_status()
+    try:
+        choice = response.json()["choices"][0]
+        if not isinstance(choice, dict) or not isinstance(choice.get("message"), dict):
+            raise ValueError("Invalid response envelope.")
+        return choice
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise _model_denial(AIPolicyDenied("ai_invalid_output")) from exc
+
+
+def _tool_format_unsupported(response) -> bool:
+    if response.status_code not in (400, 404, 422):
+        return False
+    try:
+        error = response.json()["error"]
+        return error.get("param") in ("tools", "tool_choice") and error.get("code") in (
+            "unsupported_parameter", "unsupported_value", "tool_not_supported",
+        )
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
 
 
 def extract_xml_text(content: bytes) -> list[str]:
@@ -245,14 +320,167 @@ def source_sample(pages: dict[int, str]) -> list[dict]:
     return sample
 
 
+_HEADER_FORM_RULES: list[tuple[str, re.Pattern[str]]] = [
+    ("claims-and-applications", re.compile(r"\b(?:va\s+form\s+21-526(?:ez)?|21-526(?:ez)?|va\s+form\s+20-099[56]|20-099[56]|10182|application\s+for\s+disability\s+compensation|supplemental\s+claim|higher-level\s+review)\b", re.I)),
+    ("lay-witness", re.compile(r"\b(?:va\s+form\s+21-4138|21-4138|va\s+form\s+21-10210|21-10210|statement\s+in\s+support\s+of\s+claim|lay/witness\s+statement|buddy\s+statement|witness\s+statement)\b", re.I)),
+    ("authorization-consent", re.compile(r"\b(?:va\s+form\s+21-4142(?:a)?|21-4142(?:a)?|authorization\s+to\s+disclose\s+information|release\s+of\s+medical\s+records)\b", re.I)),
+    ("representation", re.compile(r"\b(?:va\s+form\s+21-22(?:a)?|21-22(?:a)?|appointment\s+of\s+veterans\s+service\s+organization)\b", re.I)),
+    ("service-treatment", re.compile(r"\b(?:sf[\s_-]?600|standard\s+form\s+600|service\s+treatment\s+record|chronological\s+record\s+of\s+medical\s+care|service\s+clinic\s+visit)\b", re.I)),
+    ("military-personnel", re.compile(r"\b(?:dd[\s-]?(?:form\s+)?214|ngb[\s-]?22|certificate\s+of\s+release\s+or\s+discharge)\b", re.I)),
+    ("health-assessments", re.compile(r"\b(?:separation\s+health\s+assessment|sha\s+part\s+[ab]|dd[\s-]?(?:form\s+)?280[78]|periodic\s+health\s+assessment)\b", re.I)),
+    ("prior-examination", re.compile(r"\b(?:disability\s+benefits\s+questionnaire|dbq|c&p\s+(?:exam|disability\s+examination)|compensation\s+and\s+pension)\b", re.I)),
+    ("examination-requests", re.compile(r"\b(?:exam(?:ination)?\s+scheduling\s+request|esr\s+intake\s+cover|schedulingrequestuniqueidentifier|attachment\s+f)\b", re.I)),
+    ("hospital-surgical", re.compile(r"\b(?:discharge\s+summary|operative\s+report|inpatient\s+admission|surgical\s+procedure\s+note)\b", re.I)),
+    ("laboratory", re.compile(r"\b(?:laboratory\s+report|lab\s+report|complete\s+blood\s+count|cbc\s+panel|metabolic\s+panel|urinalysis\s+report|pathology\s+report)\b", re.I)),
+    ("imaging", re.compile(r"\b(?:diagnostic\s+imaging\s+report|radiology\s+report|imaging\s+report|mri\s+report|ct\s+report|x-ray\s+report|ultrasound\s+report)\b", re.I)),
+    ("diagnostic-tests", re.compile(r"\b(?:audiology\s+evaluation|audiogram|audiometric\s+evaluation|pulmonary\s+function\s+test|echocardiogram|electrocardiogram|nerve\s+conduction\s+study)\b", re.I)),
+    ("va-medical-records", re.compile(r"\b(?:va\s+outpatient\s+(?:visit|clinic|note)|vamc|veterans\s+health\s+administration|cprs\s+progress\s+note|scanned\s+clinic\s+note)\b", re.I)),
+    ("private-medical-records", re.compile(r"\b(?:private\s+clinic\s+consultation|private\s+medical\s+record|community\s+care\s+consultation|attending\s+physician\s+consultation)\b", re.I)),
+    ("medication-prescription", re.compile(r"\b(?:medication\s+history|pharmacy\s+record|active\s+medications|dispensed\s+medication\s+list)\b", re.I)),
+    ("medical-opinions", re.compile(r"\b(?:independent\s+medical\s+opinion|nexus\s+letter|medical\s+opinion\s+report)\b", re.I)),
+    ("insurance-financial", re.compile(r"\b(?:explanation\s+of\s+benefits|cms[\s_-]?eob|this\s+is\s+not\s+a\s+bill)\b", re.I)),
+]
+_ADMIN_OTHER_HEADER_RE = re.compile(
+    r"\b(?:miscellaneous|administrative\s+(?:record|notice|correspondence)|general\s+correspondence|fax\s+cover\s+sheet|cover\s+letter)\b",
+    re.I,
+)
+_STRUCTURAL_LAB_TABLE_RE = re.compile(
+    r"(?:test\s+(?:name|component).*?result.*?(?:unit|ref(?:erence)?\s*range)|"
+    r"(?:\b[A-Za-z][A-Za-z0-9\s/-]{2,24}\s*[:|]\s*\d+(?:\.\d+)?\s*(?:g/dL|mg/dL|mmol/L|K/uL|M/uL|U/L|mEq/L|%|pg|fL)\b))",
+    re.I,
+)
+_HEADER_DATE_RE = re.compile(
+    r"\b(?:date(?:\s+of\s+(?:service|visit|exam|collection|discharge|report))?|dos|"
+    r"service\s+date|visit\s+date|exam\s+date)\s*[:=#]?\s*"
+    r"(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4}|[A-Z][a-z]{2,8}\s+\d{1,2},\s+\d{4})",
+    re.I,
+)
+_ICD10_RE = re.compile(r"\b(?:ICD[-\s]?10(?:-CM)?\s*[:#]?\s*)?([A-TV-Z][0-9][0-9AB]\.[0-9A-TV-Z]{1,4})\b")
+_CPT_RE = re.compile(r"\bCPT\s*[:#]?\s*(\d{5})\b", re.I)
+
+
+def _top_header_text(sample: list[dict]) -> str:
+    """Extract top-of-page header lines (first 8 non-empty lines / 450 chars per page)."""
+    chunks = []
+    for page in sample:
+        raw = str(page.get("text") or "")
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()][:8]
+        header_block = " ".join(lines)[:450]
+        if header_block:
+            chunks.append(header_block)
+    return " ".join(chunks)
+
+
+def _classify_header_and_forms(sample: list[dict]) -> tuple[str, bool, bool]:
+    """
+    Tier 2 classification using top-of-page headers, official VA form numbers, and lab tables.
+    Returns (category, low_confidence_fallback, administrative_other).
+    """
+    header_text = _top_header_text(sample)
+    if not header_text.strip():
+        return "other", True, False
+
+    for category, rx in _HEADER_FORM_RULES:
+        if rx.search(header_text):
+            return category, False, False
+
+    full_text = " ".join(str(p.get("text") or "")[:1800] for p in sample)
+    # Check structural lab table patterns across the sample (without arbitrary prose keywords)
+    lab_table_hits = len(_STRUCTURAL_LAB_TABLE_RE.findall(full_text))
+    if lab_table_hits >= 2 or (
+        re.search(r"\b(?:test|analyte)\b.*\bresult\b.*\b(?:reference|range|unit)\b", full_text, re.I)
+    ):
+        return "laboratory", False, False
+
+    if _ADMIN_OTHER_HEADER_RE.search(header_text):
+        return "other", False, True
+
+    return "other", True, False
+
+
+def build_fallback_fact_card(
+    title: str,
+    pages: dict[int, str],
+    lab_panels: list[dict],
+    citation_pages: list[int],
+) -> str:
+    """Build a structured deterministic fact card (no fake prose) when AI is unavailable."""
+    combined = "\n".join(str(pages.get(p) or "") for p in sorted(pages.keys()))
+    if not combined.strip():
+        return "Form/Title: Unreadable or empty document · OCR_TEXT_EMPTY"
+
+    # 1. Form / Title
+    form_match = re.search(
+        r"\b(?:VA\s+Form\s+[0-9]{2}-[0-9A-Za-z]+|DD\s+(?:Form\s+)?(?:214|2807|2808)|SF[\s-]?600|DBQ(?:\s+[A-Za-z &/-]{3,36})?)\b",
+        combined[:2500],
+        re.I,
+    )
+    form_title = form_match.group(0).strip() if form_match else (title or "Clinical Record")
+
+    # 2. Service Date(s)
+    dates: list[str] = []
+    for m in _HEADER_DATE_RE.finditer(combined[:4000]):
+        val = m.group(1)
+        if val and val not in dates:
+            dates.append(val)
+        if len(dates) >= 3:
+            break
+
+    # 3. ICD-10 / CPT codes
+    codes: list[str] = []
+    for m in _ICD10_RE.finditer(combined[:6000]):
+        c = f"ICD-10 {m.group(1)}"
+        if c not in codes:
+            codes.append(c)
+        if len(codes) >= 4:
+            break
+    for m in _CPT_RE.finditer(combined[:6000]):
+        c = f"CPT {m.group(1)}"
+        if c not in codes:
+            codes.append(c)
+        if len(codes) >= 6:
+            break
+
+    # 4. Abnormal Lab Flags
+    abnormal_labs: list[str] = []
+    for panel in lab_panels or []:
+        for row in panel.get("results", []):
+            status = str(row.get("status") or "").lower()
+            if status in {"abnormal", "critical", "high", "low"}:
+                name = row.get("name") or row.get("test") or "Lab"
+                val = row.get("value") or ""
+                abnormal_labs.append(f"{name} {val} ({status})".strip())
+            if len(abnormal_labs) >= 4:
+                break
+
+    # 5. Page Citations
+    sorted_p = sorted(pages.keys())
+    if sorted_p:
+        page_label = f"p. {sorted_p[0]}" if len(sorted_p) == 1 else f"pp. {sorted_p[0]}–{sorted_p[-1]}"
+    elif citation_pages:
+        page_label = f"pp. {', '.join(str(p) for p in citation_pages[:4])}"
+    else:
+        page_label = "p. 1"
+
+    parts = [f"Form/Title: {form_title}"]
+    parts.append(f"Service Date(s): {', '.join(dates)}" if dates else "Service Date(s): Not stated")
+    parts.append(f"Codes: {', '.join(codes)}" if codes else "Codes: None detected")
+    parts.append(f"Abnormal Labs: {', '.join(abnormal_labs)}" if abnormal_labs else "Abnormal Labs: None detected")
+    parts.append(f"Pages: {page_label}")
+    return " · ".join(parts)
+
+
 def local_suggest(sample: list[dict]) -> ReviewSuggestion:
-    source = " ".join(page["text"].lower() for page in sample)
-    category = max(KEYWORDS, key=lambda category: sum(term in source for term in KEYWORDS[category]))
-    if not any(term in source for term in KEYWORDS[category]):
-        category = "other"
-    first_text = sample[0]["text"][:320] if sample else "No excerpt available."
+    category, _, _ = _classify_header_and_forms(sample)
+    pages_dict = {int(p.get("page", idx + 1)): str(p.get("text") or "") for idx, p in enumerate(sample)}
+    title = ""
+    if sample:
+        first_lines = [ln.strip() for ln in str(sample[0].get("text") or "").splitlines() if ln.strip()]
+        title = first_lines[0][:80] if first_lines else ""
+    summary = build_fallback_fact_card(title, pages_dict, [], [p["page"] for p in sample[:3]])
     return ReviewSuggestion(
-        category=category, summary=first_text,
+        category=category,
+        summary=summary,
         citation_pages=[page["page"] for page in sample[:3]] if sample else [1],
     )
 
@@ -279,30 +507,6 @@ def azure_suggest(sample: list[dict]) -> ReviewSuggestion:
         raise DocumentProcessingError("The AI summary contained invalid or missing citations.") from exc
 
 
-def _strip_json_fences(content: str) -> str:
-    text = content.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"\s*```$", "", text)
-    return text.strip()
-
-
-def _extract_json_object(content: str) -> str:
-    """Strip markdown fences and isolate the outermost JSON object if prose surrounds it."""
-    cleaned = _strip_json_fences(content)
-    try:
-        json.loads(cleaned)
-        return cleaned
-    except ValueError:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start != -1 and end > start:
-            candidate = cleaned[start : end + 1]
-            json.loads(candidate)
-            return candidate
-        raise
-
-
 class AgenticModelRouter:
     """
     Resilient Model Router with bounded retry, adaptive timeouts, time-bounded
@@ -321,7 +525,8 @@ class AgenticModelRouter:
 
     def _has_azure(self) -> bool:
         return bool(
-            settings.azure_openai_endpoint.strip()
+            settings.intake_provider in {"local", "azure-openai"}
+            and settings.azure_openai_endpoint.strip()
             and settings.azure_openai_api_key
             and settings.azure_openai_api_key.get_secret_value().strip()
         )
@@ -388,27 +593,24 @@ class AgenticModelRouter:
         request = {
             "model": settings.azure_openai_deployment,
             "messages": [
-                {"role": "system", "content": instructions},
+                {"role": "system", "content": instructions + EVIDENCE_INSTRUCTIONS},
                 {"role": "user", "content": json.dumps(sources, ensure_ascii=False)},
             ],
-            "max_completion_tokens": max_tokens,
+            "max_completion_tokens": _limit_output_tokens(schema_name, max_tokens),
             "response_format": {"type": "json_schema", "json_schema": {
                 "name": schema_name, "strict": True, "schema": schema,
             }},
         }
-        with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=8.0), follow_redirects=False, trust_env=False) as client:
-            _require_model_disclosure()
-            response = client.post(
-                url, json=request,
-                headers={"api-key": key.get_secret_value()},
-            )
-        response.raise_for_status()
-        choice = response.json()["choices"][0]
-        if choice["finish_reason"] != "stop" or choice["message"].get("refusal"):
-            raise ValueError("Incomplete suggestion from Azure.")
-        content = choice["message"]["content"]
+        response = _send_model(
+            schema_name, "primary", url, payload=request,
+            headers={"api-key": key.get_secret_value()}, timeout=read_timeout,
+        )
+        choice = _provider_choice(response)
+        if choice.get("finish_reason") != "stop" or choice["message"].get("refusal") or choice["message"].get("tool_calls"):
+            raise _model_denial(AIPolicyDenied("ai_provider_response_rejected"))
+        content = choice["message"].get("content")
         if not isinstance(content, str) or not content.strip():
-            raise ValueError("Empty suggestion from Azure.")
+            raise _model_denial(AIPolicyDenied("ai_invalid_output"))
         return _private_model_output(content)
 
     def _call_secondary(
@@ -432,6 +634,8 @@ class AgenticModelRouter:
         headers = {"Authorization": f"Bearer {key.get_secret_value().strip()}"}
         user_msg = json.dumps(_private_model_input(url, schema_name, sources), ensure_ascii=False)
         schema = protect_model_schema(schema, schema_name)
+        max_tokens = _limit_output_tokens(schema_name, max_tokens)
+        instructions += EVIDENCE_INSTRUCTIONS
 
         # Prefer provider-native structured output (function tool schema) where supported
         if self._secondary_supports_tools:
@@ -454,26 +658,38 @@ class AgenticModelRouter:
                 ],
                 "tool_choice": {"type": "function", "function": {"name": schema_name}},
             }
-            with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=8.0), follow_redirects=False, trust_env=False) as client:
-                _require_model_disclosure()
-                response = client.post(url, json=tool_payload, headers=headers)
-            if response.status_code in (400, 404, 422):
+            response = _send_model(
+                schema_name, "secondary", url, payload=tool_payload,
+                headers=headers, timeout=read_timeout,
+            )
+            if _tool_format_unsupported(response):
                 logger.info("[Model Router] Secondary gateway rejected native tool schema (%s); using JSON prompt mode.", response.status_code)
                 self._secondary_supports_tools = False
             else:
-                response.raise_for_status()
-                choice = response.json()["choices"][0]
+                choice = _provider_choice(response)
                 msg = choice.get("message") or {}
                 tool_calls = msg.get("tool_calls") or []
-                if tool_calls and isinstance(tool_calls[0], dict):
-                    fn_args = (tool_calls[0].get("function") or {}).get("arguments")
+                if msg.get("refusal") or choice.get("finish_reason") not in (
+                    "stop", "tool_calls", "end_turn", None,
+                ):
+                    raise _model_denial(AIPolicyDenied("ai_provider_response_rejected"))
+                if tool_calls:
+                    if len(tool_calls) != 1 or not isinstance(tool_calls[0], dict):
+                        raise _model_denial(AIPolicyDenied("ai_unknown_tool"))
+                    function = tool_calls[0].get("function") or {}
+                    if (tool_calls[0].get("type") != "function" or not isinstance(function, dict)
+                            or function.get("name") != schema_name):
+                        raise _model_denial(AIPolicyDenied("ai_unknown_tool"))
+                    fn_args = function.get("arguments")
                     if isinstance(fn_args, str) and fn_args.strip():
-                        return _private_model_output(_extract_json_object(fn_args)), "native-tool-schema"
+                        return _private_model_output(fn_args), "native-tool-schema"
                     if isinstance(fn_args, dict):
                         return _private_model_output(json.dumps(fn_args, ensure_ascii=False)), "native-tool-schema"
+                    raise _model_denial(AIPolicyDenied("ai_invalid_output"))
                 raw_content = msg.get("content")
                 if isinstance(raw_content, str) and raw_content.strip():
-                    return _private_model_output(_extract_json_object(raw_content)), "tool-fallback-content"
+                    return _private_model_output(raw_content), "tool-fallback-content"
+                raise _model_denial(AIPolicyDenied("ai_invalid_output"))
 
         system_prompt = (
             f"{instructions}\n\n"
@@ -488,17 +704,17 @@ class AgenticModelRouter:
             ],
             "max_tokens": max_tokens,
         }
-        with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=8.0), follow_redirects=False, trust_env=False) as client:
-            _require_model_disclosure()
-            response = client.post(url, json=payload, headers=headers)
-        response.raise_for_status()
-        choice = response.json()["choices"][0]
-        if choice.get("finish_reason") not in ("stop", "end_turn", None) or choice.get("message", {}).get("refusal"):
-            raise ValueError("Incomplete secondary LLM suggestion.")
+        response = _send_model(
+            schema_name, "secondary-json", url, payload=payload, headers=headers, timeout=read_timeout,
+        )
+        choice = _provider_choice(response)
+        msg = choice.get("message") or {}
+        if choice.get("finish_reason") not in ("stop", "end_turn", None) or msg.get("refusal") or msg.get("tool_calls"):
+            raise _model_denial(AIPolicyDenied("ai_provider_response_rejected"))
         content = choice.get("message", {}).get("content")
         if not isinstance(content, str) or not content.strip():
-            raise ValueError("Empty secondary LLM suggestion.")
-        return _private_model_output(_extract_json_object(content)), "json-prompt"
+            raise _model_denial(AIPolicyDenied("ai_invalid_output"))
+        return _private_model_output(content), "json-prompt"
 
     def execute(
         self,
@@ -533,7 +749,7 @@ class AgenticModelRouter:
                 return content
             except ModelDisclosureDenied:
                 raise
-            except Exception as first_exc:
+            except (httpx.TransportError, httpx.HTTPStatusError) as first_exc:
                 retries += 1
                 logger.warning("[Model Router] Primary Azure call failed (%s). Retrying 1 time...", type(first_exc).__name__)
                 time.sleep(0.5)
@@ -553,22 +769,23 @@ class AgenticModelRouter:
                     return content
                 except ModelDisclosureDenied:
                     raise
-                except Exception as retry_exc:
+                except (httpx.TransportError, httpx.HTTPStatusError) as retry_exc:
                     failover_triggered = True
                     with self._lock:
                         self.azure_circuit_open_until = time.monotonic() + self.CIRCUIT_COOLDOWN_SECONDS
                         self.active_primary = "secondary"
                         self.failover_count += 1
                     logger.warning(
-                        "[Model Router] Primary Azure failed after retry (%s). Circuit opened for %.0fs; routing to Secondary (%s).",
+                        "[Model Router] Primary Azure failed after retry (%s). Circuit opened for %.0fs.",
                         type(retry_exc).__name__,
                         self.CIRCUIT_COOLDOWN_SECONDS,
-                        settings.secondary_llm_model,
                     )
                     if not self._has_secondary():
                         raise DocumentProcessingError(f"AI review service error: {type(retry_exc).__name__}") from retry_exc
 
         if self._has_secondary():
+            if failover_triggered:
+                event("ai_fallback_attempted", "transient_primary_failure")
             sec_model_name = (settings.secondary_llm_model or "secondary-llm").strip()
             try:
                 content, structured_mode = self._call_secondary(
@@ -585,7 +802,7 @@ class AgenticModelRouter:
                 return content
             except ModelDisclosureDenied:
                 raise
-            except Exception as first_exc:
+            except (httpx.TransportError, httpx.HTTPStatusError) as first_exc:
                 retries += 1
                 logger.warning("[Model Router] Secondary call failed (%s). Retrying 1 time.", type(first_exc).__name__)
                 time.sleep(0.5)
@@ -604,7 +821,7 @@ class AgenticModelRouter:
                     return content
                 except ModelDisclosureDenied:
                     raise
-                except Exception as retry_exc:
+                except (httpx.TransportError, httpx.HTTPStatusError) as retry_exc:
                     logger.error("[Model Router] Secondary failed after retry (%s).", type(retry_exc).__name__)
                     self._record_audit("local", {
                         "provider": "local",
@@ -641,9 +858,18 @@ def azure_review_completion(
     max_tokens: int = 700,
     timeout_seconds: float | None = None,
 ) -> str:
-    return _global_model_router.execute(
+    from app.security.ai.validation import validate_completion
+
+    result = _global_model_router.execute(
         schema_name, schema, instructions, sources, max_tokens=max_tokens, timeout_seconds=timeout_seconds
     )
+    try:
+        execution = active_execution(schema_name)
+        validate_completion(schema_name, result, sources)
+        execution.accepted = True
+    except AIPolicyDenied as exc:
+        raise _model_denial(exc) from exc
+    return result
 
 
 def derive_document_title(filename: str, sample_text: str, category: str) -> str:
@@ -757,7 +983,13 @@ STANDALONE_DOCUMENT_HEADERS = (
 )
 
 
-def detect_sections(pages: dict[int, str], filename: str = "", expected_claimant: str | None = None) -> list[dict]:
+def detect_sections(
+    pages: dict[int, str],
+    filename: str = "",
+    expected_claimant: str | None = None,
+    *,
+    conservative_offline: bool = False,
+) -> list[dict]:
     """
     Identify individual clinical reports / documents inside uploaded files.
     Continuous multi-page forms (DBQs, 21-526EZ, SHA, SF-600, etc.) are preserved
@@ -776,7 +1008,8 @@ def detect_sections(pages: dict[int, str], filename: str = "", expected_claimant
     fn_lower = filename.lower()
     overall_cat = classify_page_text(full_sample, filename)
 
-    is_continuous_form = any(k in fn_lower or k in full_sample for k in (
+    first_page_sample = pages.get(min_page, "")[:2000].lower()
+    is_continuous_form = any(k in fn_lower or k in first_page_sample for k in (
         "526ez", "21-526", "21-10210", "21-22", "21-4142", "sha part a",
         "separation health assessment", "knee and lower leg", "skin diseases",
         "sf_600", "sf-600", "sf 600", "explanation of benefits", "cms_eob"
@@ -789,9 +1022,21 @@ def detect_sections(pages: dict[int, str], filename: str = "", expected_claimant
         r"BEGIN\s+NEW\s+DOCUMENT",
         re.IGNORECASE
     )
+    PAGE_ONE_RESET_RE = re.compile(r"\bpage\s+1\s+of\s+\d+\b", re.IGNORECASE)
+    FORM_HEADER_ID_RE = re.compile(
+        r"\b(?:va\s+form\s+[0-9]{2}-[0-9a-z]+|dd\s+(?:form\s+)?(?:214|2807|2808)|sf[\s-]?600|standard\s+form\s+600)\b",
+        re.IGNORECASE,
+    )
+    LETTERHEAD_RESET_RE = re.compile(
+        r"(?:department\s+of\s+veterans\s+affairs|medical\s+center|outpatient\s+clinic|community\s+clinic|hospital|radiology|laboratory)",
+        re.IGNORECASE,
+    )
 
     was_unreadable = len(clean(pages[min_page])) < 10
+    prior_mismatch = check_claimant_match([{"text": pages[min_page]}], expected_claimant)
     current_cat = overall_cat
+    first_form_m = FORM_HEADER_ID_RE.search(pages.get(min_page, "")[:450])
+    current_form_id = first_form_m.group(0).lower() if first_form_m else ""
 
     for p in sorted_pages[1:]:
         text = pages.get(p, "").strip()
@@ -800,11 +1045,13 @@ def detect_sections(pages: dict[int, str], filename: str = "", expected_claimant
         lines = [line.strip() for line in text.split("\n") if line.strip() and not any(b in line.lower() for b in ("synthetic", "ocr", "page "))]
         first_line = lines[0] if lines else ""
         first_line_lower = first_line.lower()
+        top_lines_text = " ".join([ln.strip() for ln in text.splitlines() if ln.strip()][:6])[:450]
 
         if BOUNDARY_MARKERS.search(text):
             boundaries.append(p)
             current_cat = classify_page_text(text, filename)
             was_unreadable = is_unreadable
+            prior_mismatch = check_claimant_match([{"text": text}], expected_claimant)
             continue
 
         if is_continuous_form:
@@ -818,6 +1065,22 @@ def detect_sections(pages: dict[int, str], filename: str = "", expected_claimant
 
         has_standalone_header = any(h in first_line_lower or (len(lines) > 1 and h in lines[1].lower()) for h in STANDALONE_DOCUMENT_HEADERS)
         page_cat = classify_page_text(text, filename)
+
+        if conservative_offline:
+            claimant_match = check_claimant_match([{"text": text}], expected_claimant)
+            identity_changed = claimant_match != prior_mismatch
+            prior_mismatch = claimant_match
+            page_one_reset = bool(PAGE_ONE_RESET_RE.search(top_lines_text))
+            form_m = FORM_HEADER_ID_RE.search(top_lines_text)
+            next_form_id = form_m.group(0).lower() if form_m else ""
+            new_form_reset = bool(next_form_id and next_form_id != current_form_id)
+            letterhead_reset = bool(LETTERHEAD_RESET_RE.search(first_line_lower) and page_cat != "other" and page_cat != current_cat)
+            if identity_changed or has_standalone_header or page_one_reset or new_form_reset or letterhead_reset:
+                boundaries.append(p)
+                current_cat = page_cat
+                if next_form_id:
+                    current_form_id = next_form_id
+            continue
 
         if has_standalone_header:
             boundaries.append(p)
@@ -857,6 +1120,11 @@ def check_claimant_match(sample: list[dict], expected_claimant: str | None) -> s
     if not expected_claimant or expected_claimant.lower() in ("claimant not provided", "synthetic intake claimant", "intake claimant"):
         return "aligned"
     combined = " ".join(p.get("text", "").lower() for p in sample)
+    expected = expected_claimant.strip().lower()
+    if re.fullmatch(r"[a-z0-9-]*\d[a-z0-9-]*", expected):
+        identifiers = re.findall(r"\b(?:claimant|patient)\s+id\s*[:=]\s*([a-z0-9-]+)", combined)
+        if identifiers:
+            return "aligned" if all(identifier == expected for identifier in identifiers) else "mismatch"
     match = re.search(r"(?:patient|claimant|veteran|service member)(?:\s*name)?\s*[:=]\s*([A-Za-z]+,\s*[A-Za-z]+|[A-Za-z]+\s+[A-Za-z]+)", combined)
     if match:
         found_name = match.group(1).lower().strip()
@@ -954,13 +1222,98 @@ def extract_structured_lab_data(text: str, category: str, filename: str) -> list
 CLASSIFICATION_PROMPT = PromptTemplate.from_template(STAGE1_LANGCHAIN_CLASSIFICATION_TEMPLATE)
 
 
+def _resolve_ai_classification_source() -> str:
+    """Determine whether Primary AI or Secondary AI produced the last completion."""
+    audit = _global_model_router.get_last_audit()
+    return (
+        "primary_llm" if audit.get("structuredMode") == "azure-strict-json-schema"
+        else "secondary_llm"
+    )
+
+
+def retry_ai_summaries_for_document(doc: dict, pages: dict[int, str]) -> dict:
+    """
+    Non-destructive Retry AI Summary: fills missing AI summaries on existing sections
+    without re-splitting boundaries, altering page ranges, or overwriting staff_verified categories.
+    """
+    sections = [dict(s) for s in (doc.get("sections") or [])]
+    if not sections and pages:
+        sorted_p = sorted(pages.keys())
+        sections = [{
+            "sectionId": "sec-1",
+            "title": doc.get("title") or "Clinical Document",
+            "category": doc.get("category") or "other",
+            "startPage": sorted_p[0],
+            "endPage": sorted_p[-1],
+            "pageCount": len(sorted_p),
+            "pages": sorted_p,
+            "unreadable": False,
+        }]
+
+    doc_staff_verified = doc.get("classificationSource") == "staff_verified" or bool(doc.get("userReclassified"))
+    ai_source = "primary_llm"
+    updated = False
+    if not pages or suspicious_evidence([{"text": text} for text in pages.values()]):
+        raise DocumentProcessingError("Document text requires staff review.")
+
+    for sec in sections:
+        if sec.get("unreadable") or sec.get("wrongPatient") or sec.get("isDuplicate"):
+            sec["classificationSource"] = sec.get("classificationSource") or "deterministic_fallback"
+            continue
+        sec_pages = sec.get("pages") or list(range(int(sec.get("startPage", 1)), int(sec.get("endPage", 1)) + 1))
+        sec_sample = [{"page": p, "text": str(pages.get(p) or "")[:1800]} for p in sec_pages if pages.get(p)]
+        if not sec_sample:
+            continue
+        is_staff_verified = sec.get("classificationSource") == "staff_verified" or bool(sec.get("userReclassified")) or (len(sections) == 1 and doc_staff_verified)
+        try:
+            suggestion = azure_suggest(sec_sample)
+            updated = True
+            ai_source = _resolve_ai_classification_source()
+            sec["summary"] = suggestion.summary
+            sec["citationPages"] = suggestion.citation_pages or sec_pages
+            if is_staff_verified:
+                sec["classificationSource"] = "staff_verified"
+            else:
+                new_cat = suggestion.category
+                if new_cat == "va-request":
+                    new_cat = "examination-requests"
+                elif new_cat == "hospital":
+                    new_cat = "hospital-surgical"
+                sec["category"] = new_cat
+                sec["classificationSource"] = ai_source
+                sec["confidence"] = 96 if new_cat != "other" else 75
+        except DocumentProcessingError as exc:
+            raise DocumentProcessingError("AI summary could not be refreshed.") from exc
+
+    if not updated:
+        raise DocumentProcessingError("No readable section is available for summary refresh.")
+
+    if len(sections) == 1:
+        overall_summary = sections[0].get("summary", doc.get("processing", {}).get("summary", ""))
+        overall_category = doc.get("category") if doc_staff_verified else sections[0].get("category", doc.get("category", "other"))
+    else:
+        overall_summary = f"Multi-section medical eFolder containing {len(sections)} logical reports across {len(pages) or doc.get('pageCount', 1)} pages."
+        overall_category = doc.get("category", "other")
+
+    final_source = "staff_verified" if doc_staff_verified else ai_source
+    return {
+        "sections": sections,
+        "summary": overall_summary,
+        "category": overall_category,
+        "classificationSource": final_source,
+        "provider": settings.intake_provider if settings.intake_provider != "local" else "ai",
+        "aiUnavailable": False,
+        "retryable": False,
+    }
+
+
 def run_langchain_classification(
     sample: list[dict], *, local_only: bool = False,
 ) -> tuple[ReviewSuggestion, str, bool]:
     """Run LangChain classification chain with approved LLM or expert local engine."""
-    provider = "local" if local_only else settings.intake_provider
+    provider = settings.intake_provider if not local_only and external_provider_configured() else "local"
     ai_unavailable = False
-    if provider == "azure-openai":
+    if provider != "local":
         try:
             return azure_suggest(sample), "ai", False
         except DocumentProcessingError:
@@ -1002,8 +1355,12 @@ class IntakeWorkflowState(TypedDict, total=False):
     excerpts: list[dict]
     provider: str
     ai_unavailable: bool
+    ai_content_status: str
     retryable: bool
     error: str | None
+    reason_codes: list[str]
+    low_confidence_fallback: bool
+    classification_source: str
 
 
 def node_identify_and_hash(state: IntakeWorkflowState) -> dict:
@@ -1042,7 +1399,13 @@ def node_split_sections(state: IntakeWorkflowState) -> dict:
     pages = state.get("pages", {})
     filename = state.get("filename", "")
     expected_claimant = state.get("expected_claimant")
-    sections = detect_sections(pages, filename, expected_claimant)
+    conservative_offline = bool(state.get("local_only")) or not external_provider_configured()
+    sections = detect_sections(
+        pages,
+        filename,
+        expected_claimant,
+        conservative_offline=conservative_offline,
+    )
     return {"sections": sections}
 
 
@@ -1057,19 +1420,26 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
     if not pages:
         return {
             "category": "other",
-            "summary": "Document contains no readable text layer.",
-            "citation_pages": [1] if pages else [],
+            "summary": "Form/Title: Unreadable or empty document · OCR_TEXT_EMPTY",
+            "citation_pages": [],
             "excerpts": [],
             "error": "No text layer was found. Provide a searchable copy or review the source manually.",
             "provider": "local",
             "ai_unavailable": False,
             "retryable": False,
             "sections": [],
+            "reason_codes": ["OCR_TEXT_EMPTY"],
+            "low_confidence_fallback": False,
         }
 
-    local_only = bool(state.get("local_only"))
-    provider = "local" if local_only else settings.intake_provider
+    suspicious = suspicious_evidence([{"text": text} for text in pages.values()])
+    if suspicious:
+        event("ai_human_review_required", "ai_suspicious_evidence")
+    local_only = bool(state.get("local_only")) or suspicious
+    provider = settings.intake_provider if not local_only and external_provider_configured() else "local"
     ai_unavailable = False
+    low_conf_sections = False
+    admin_other_sections = False
 
     # Classify each logical section individually
     for sec in sections:
@@ -1079,9 +1449,11 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
         
         if sec.get("unreadable") or len(cleaned_sec) < 10:
             sec["category"] = "other"
-            sec["summary"] = "Unreadable scanned content requiring staff review."
+            sec["summary"] = "Form/Title: Unreadable scanned content · OCR_TEXT_EMPTY"
             sec["confidence"] = 0
             sec["citationPages"] = [sec["startPage"]]
+            sec["reasonCodes"] = ["OCR_TEXT_EMPTY"]
+            sec["classificationSource"] = "deterministic_fallback"
         else:
             sec_sample = [{"page": p, "text": pages.get(p, "")[:1800]} for p in sec_pages if pages.get(p)]
             suggestion, prov, ai_unavail = run_langchain_classification(
@@ -1090,24 +1462,46 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
             if ai_unavail:
                 ai_unavailable = True
                 provider = prov
-            
+            sec_source = "deterministic_fallback" if (prov == "local" or ai_unavail) else _resolve_ai_classification_source()
+            sec["classificationSource"] = sec_source
+
+            _, header_low_conf, admin_other = _classify_header_and_forms(sec_sample)
             title_l = sec["title"].lower()
             if "esr intake cover" in title_l or "esr" in title_l:
                 category = "examination-requests"
+                sec_low_conf = False
             elif "discharge summary" in title_l:
                 category = "hospital-surgical"
+                sec_low_conf = False
             elif "scanned clinic note" in title_l:
                 category = "va-medical-records"
+                sec_low_conf = False
             else:
                 category = sec.get("category") or suggestion.category
                 if category == "va-request":
                     category = "examination-requests"
                 elif category == "hospital":
                     category = "hospital-surgical"
-                
+                sec_low_conf = (
+                    (provider == "local" or ai_unavailable)
+                    and category == "other"
+                    and header_low_conf
+                    and not admin_other
+                )
+                if admin_other:
+                    admin_other_sections = True
+
+            if sec_low_conf:
+                low_conf_sections = True
+                sec["reasonCodes"] = ["LOW_CONFIDENCE_FALLBACK"]
+                sec["lowConfidenceFallback"] = True
+            else:
+                sec["reasonCodes"] = []
+                sec["lowConfidenceFallback"] = False
+
             sec["category"] = category
             sec["summary"] = suggestion.summary or cleaned_sec[:240]
-            sec["confidence"] = 96 if category not in ("other",) else 60
+            sec["confidence"] = 45 if sec_low_conf else (96 if category not in ("other",) or admin_other else 60)
             sec["citationPages"] = [p for p in sec_pages]
             
         sp = sec["startPage"]
@@ -1138,6 +1532,28 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
     if not sources and sample:
         sources = sample[:3]
 
+    reason_codes: list[str] = []
+    if any(s.get("unreadable") for s in sections):
+        reason_codes.append("OCR_TEXT_EMPTY")
+    overall_low_conf = (
+        (provider == "local" or ai_unavailable)
+        and overall_category == "other"
+        and low_conf_sections
+        and not admin_other_sections
+    )
+    if overall_low_conf:
+        reason_codes.append("LOW_CONFIDENCE_FALLBACK")
+
+    overall_source = (
+        "deterministic_fallback"
+        if (provider == "local" or ai_unavailable)
+        else (
+            "secondary_llm"
+            if any(s.get("classificationSource") == "secondary_llm" for s in sections)
+            else "primary_llm"
+        )
+    )
+
     return {
         "category": overall_category,
         "summary": overall_summary,
@@ -1145,8 +1561,12 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
         "excerpts": sources,
         "sections": sections,
         "provider": provider,
+        "ai_content_status": "human-review-required" if suspicious else "eligible",
         "ai_unavailable": ai_unavailable,
         "retryable": ai_unavailable,
+        "reason_codes": reason_codes,
+        "low_confidence_fallback": overall_low_conf,
+        "classification_source": overall_source,
     }
 
 
@@ -1170,14 +1590,33 @@ def node_extract_structured_lab(state: IntakeWorkflowState) -> dict:
         combined_text = " ".join(pages.values())
         all_lab_panels = extract_structured_lab_data(combined_text, "laboratory", filename)
 
-    return {"lab_panels": all_lab_panels, "sections": sections}
+    updates: dict = {"lab_panels": all_lab_panels, "sections": sections}
+    if pages and (state.get("provider") == "local" or state.get("ai_unavailable")):
+        for sec in sections:
+            if not sec.get("unreadable"):
+                sec_pages_map = {p: pages.get(p, "") for p in sec.get("pages", [])}
+                sec["summary"] = build_fallback_fact_card(
+                    sec.get("title") or filename,
+                    sec_pages_map,
+                    (sec.get("extractedData") or {}).get("labPanels", []),
+                    sec.get("citationPages", []),
+                )
+        if len(sections) == 1 and not sections[0].get("unreadable"):
+            updates["summary"] = sections[0]["summary"]
+        elif sections and not any(s.get("unreadable") for s in sections):
+            updates["summary"] = build_fallback_fact_card(
+                filename,
+                pages,
+                all_lab_panels,
+                state.get("citation_pages", []),
+            )
+    return updates
 
 
 def node_validate_quality(state: IntakeWorkflowState) -> dict:
     pages = state.get("pages", {})
     sections = state.get("sections", [])
     expected_claimant = state.get("expected_claimant")
-    filename = state.get("filename", "")
 
     seen_hashes = {}
     total_unreadable = 0
@@ -1216,7 +1655,9 @@ def node_validate_quality(state: IntakeWorkflowState) -> dict:
         if wrong_patient:
             issues.append("Claimant mismatch: identifies different patient in text")
         if readability == 0:
-            issues.append("Unreadable scanned content: OCR confidence below threshold")
+            issues.append("OCR_TEXT_EMPTY: Unreadable scanned content (no readable text extracted)")
+        elif sec.get("lowConfidenceFallback"):
+            issues.append("LOW_CONFIDENCE_FALLBACK: Header/form rules could not determine category; staff review required")
         elif sec.get("confidence", 100) < 50 and is_unreadable:
             issues.append("Unreadable scanned content: staff verification required")
 
@@ -1242,17 +1683,22 @@ def node_validate_quality(state: IntakeWorkflowState) -> dict:
     integrity = state.get("integrity_status", "passed")
     overall_claimant_match = "mismatch" if any(s.get("wrongPatient") for s in sections) else "aligned"
 
+    reason_codes = list(dict.fromkeys(state.get("reason_codes", [])))
+    if unreadable_pages > 0 and "OCR_TEXT_EMPTY" not in reason_codes:
+        reason_codes.append("OCR_TEXT_EMPTY")
+
     quality = {
         "fileIntegrity": integrity,
         "sha256": sha256_hash,
         "format": file_type,
         "readabilityScore": readability_score,
-        "qualityStatus": "passed" if unreadable_pages == 0 and overall_claimant_match == "aligned" and integrity == "passed" and not any(s.get("isDuplicate") for s in sections) else "needs-review",
+        "qualityStatus": "passed" if unreadable_pages == 0 and overall_claimant_match == "aligned" and integrity == "passed" and not any(s.get("isDuplicate") for s in sections) and not state.get("low_confidence_fallback") else "needs-review",
         "readablePages": readable_pages,
         "totalExpectedPages": len(pages),
         "claimantMatch": overall_claimant_match,
         "ocrApplied": any(s.get("ocrApplied") for s in sections),
         "ocrConfidence": min((s.get("ocrConfidence", 100) for s in sections), default=100),
+        "reasonCodes": reason_codes,
     }
 
     return {
@@ -1262,6 +1708,7 @@ def node_validate_quality(state: IntakeWorkflowState) -> dict:
         "claimant_match": overall_claimant_match,
         "quality": quality,
         "sections": sections,
+        "reason_codes": reason_codes,
     }
 
 
@@ -1301,7 +1748,7 @@ def process_document(
     }
     from app.security.privacy_model import invoke_private
 
-    final_state = invoke_private(intake_workflow_graph, initial_state)
+    final_state = invoke_private(intake_workflow_graph, initial_state, graph_state=IntakeWorkflowState)
 
     pages = final_state.get("pages", {})
     all_pages = [{"page": p, "text": txt[:6000]} for p, txt in sorted(pages.items()) if txt]
@@ -1318,6 +1765,10 @@ def process_document(
         "quality": final_state.get("quality", {}),
         "sourceHash": final_state.get("sha256_hash", ""),
         "provider": final_state.get("provider", "local"),
+        "aiContentStatus": final_state.get("ai_content_status", "eligible"),
+        "reasonCodes": final_state.get("reason_codes", []),
+        "lowConfidenceFallback": bool(final_state.get("low_confidence_fallback")),
+        "classificationSource": final_state.get("classification_source", "deterministic_fallback"),
     }
     if final_state.get("ai_unavailable"):
         ret["aiUnavailable"] = True

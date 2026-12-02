@@ -20,7 +20,7 @@
     "react": "19.2.0",
     "react-dom": "19.2.0",
     "typescript": "^7.0.2",
-    "vite": "6.4.2"
+    "vite": "6.4.6"
   },
   "allowScripts": {
     "esbuild@0.25.12": true

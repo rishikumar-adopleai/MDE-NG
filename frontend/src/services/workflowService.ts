@@ -624,10 +624,13 @@ export function completeClinicalReview(state: WorkspaceState, dbqId: EntityId, a
 export const qaFindingCategories = ['missing-required-field', 'incomplete-rationale', 'form-version', 'signature-readiness', 'evidence-consistency', 'attachment'] as const;
 export const qaFindingSeverities = ['blocking', 'review', 'advisory'] as const;
 
-function requireQAReview(state: WorkspaceState, review: QAReview | undefined) {
+function requireQAReview(state: WorkspaceState, review: QAReview | undefined, allowReworkReference = false) {
   if (!review || state.esrsById[review.esrId]?.workflowClosedAt || !['queued','in-review','returned'].includes(review.status)) throw new WorkflowRuleError('Select an active QA review.');
   const dbq = state.dbqsById[review.dbqId];
-  if (!dbq || dbq.contentionIds.every(id => state.contentionsById[id]?.simulatedDisposition === 'cancelled') || dbq.signedVersionId !== review.versionId || dbq.currentVersionId !== review.versionId) throw new WorkflowRuleError('This QA review requires the current signed report version.');
+  const reworkReference = allowReworkReference && review.isVaReportFix && dbq?.reworkSourceVersionId
+    && !dbq.signedVersionId && state.esrsById[dbq.esrId]?.esrType === 'rework';
+  if (!dbq || dbq.contentionIds.every(id => state.contentionsById[id]?.simulatedDisposition === 'cancelled')
+    || (!reworkReference && dbq.signedVersionId !== review.versionId) || dbq.currentVersionId !== review.versionId) throw new WorkflowRuleError('This QA review requires the current signed report version.');
   return dbq;
 }
 
@@ -670,7 +673,7 @@ export function requestCorrection(state: WorkspaceState, findingId: EntityId, co
   const review = finding ? state.qaReviewsById[finding.qaReviewId] : undefined;
   const dbq = finding ? state.dbqsById[finding.dbqId] : undefined;
   if (!finding || !review || !dbq) throw new WorkflowRuleError('The selected QA finding is no longer available.');
-  requireQAReview(state, review);
+  requireQAReview(state, review, true);
   if (finding.status !== 'open') throw new WorkflowRuleError('The selected finding is already dispositioned.');
   if (!comment.trim() || comment.length > 3000) throw new WorkflowRuleError('Add a correction request for the responsible clinician.');
   const now = nowIso();
@@ -726,7 +729,7 @@ export function resubmitCorrection(state: WorkspaceState, dbqId: EntityId, value
   const next = copyMaps(state, keys);
   let versionId = dbq.currentVersionId;
   let versionNumber = next.dbqVersionsById[versionId]?.versionNumber ?? 1;
-  if (!versionId || dbq.signedVersionId === dbq.currentVersionId) {
+  if (!versionId || dbq.signedVersionId === dbq.currentVersionId || (dbq.reworkSourceVersionId && dbq.versionIds.length === 1)) {
     versionNumber = dbq.versionIds.map((id) => state.dbqVersionsById[id]?.versionNumber ?? 0).reduce((a, b) => Math.max(a, b), 0) + 1;
     versionId = `dbqver-${dbqId}-${versionNumber}-${Date.now()}`;
     const version: DBQVersion = { id: versionId, version: 1, createdAt: now, updatedAt: now, dbqId, versionNumber, formVersion: dbq.formVersion, values: { ...values }, authoredBy: 'user-clinician', changeSummary: correction.requestComment, createdFor: 'correction-resubmission' };
@@ -1820,10 +1823,7 @@ export function assessReworkESR(
         .map(ocid => `${reworkEsrId}-${ocid}`)
         .filter(cid => next.contentionsById[cid]);
       const finalContIds = mappedConts.length ? mappedConts : [...rd.reworkContentionIds];
-      const baseValues: FieldValues = {
-        ...(origVer?.values ?? origDbq.values),
-        remarks: `${String((origVer?.values ?? origDbq.values).remarks ?? '').trim()}\n[VA Rework #${rd.reworkSequence} (${rd.reworkCategory})]: ${rd.vaSpecialInstructions}`.trim(),
-      };
+      const baseValues: FieldValues = { ...(origVer?.values ?? origDbq.values) };
       next.dbqVersionsById[rwVerId] = {
         id: rwVerId, version: 1, createdAt: now, updatedAt: now, dbqId: rwDbqId,
         versionNumber: (origVer?.versionNumber ?? 1) + 1, formVersion: origDbq.formVersion,
@@ -1835,13 +1835,8 @@ export function assessReworkESR(
         id: rwDbqId, version: 1, createdAt: now, updatedAt: now, examinationId: rwExamId,
         esrId: reworkEsrId, contentionIds: finalContIds, formType: origDbq.formType, formVersion: origDbq.formVersion,
         catalogReference: origDbq.catalogReference, values: baseValues, versionIds: [rwVerId],
-        currentVersionId: rwVerId, status: 'ready-for-qa', validationErrors: [], localReviewState: 'review-recorded',
-        signedVersionId: rwVerId,
-        localAttestation: origDbq.localAttestation ? {
-          ...origDbq.localAttestation,
-          versionId: rwVerId,
-          at: now,
-        } : undefined,
+        currentVersionId: rwVerId, status: 'ready-for-qa', validationErrors: [], localReviewState: 'not-ready',
+        reworkSourceVersionId: origVer?.id,
       };
       clonedDbqs.push(rwDbqId);
 

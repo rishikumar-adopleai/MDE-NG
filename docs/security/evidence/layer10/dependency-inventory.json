@@ -1,0 +1,1376 @@
+{
+  "schema": 1,
+  "pythonInstalled": [
+    {
+      "name": "alembic",
+      "version": "1.20.1",
+      "direct": true
+    },
+    {
+      "name": "annotated-doc",
+      "version": "0.0.7",
+      "direct": false
+    },
+    {
+      "name": "annotated-types",
+      "version": "0.8.0",
+      "direct": false
+    },
+    {
+      "name": "anyio",
+      "version": "4.16.0",
+      "direct": false
+    },
+    {
+      "name": "certifi",
+      "version": "2026.11.20",
+      "direct": false
+    },
+    {
+      "name": "cffi",
+      "version": "2.1.1",
+      "direct": false
+    },
+    {
+      "name": "charset-normalizer",
+      "version": "3.5.3",
+      "direct": false
+    },
+    {
+      "name": "click",
+      "version": "8.5.1",
+      "direct": false
+    },
+    {
+      "name": "cryptography",
+      "version": "50.0.2",
+      "direct": false
+    },
+    {
+      "name": "distro",
+      "version": "1.9.0",
+      "direct": false
+    },
+    {
+      "name": "ecdsa",
+      "version": "0.19.2",
+      "direct": false
+    },
+    {
+      "name": "fastapi",
+      "version": "0.165.0",
+      "direct": true
+    },
+    {
+      "name": "flatbuffers",
+      "version": "25.12.19",
+      "direct": false
+    },
+    {
+      "name": "h11",
+      "version": "0.16.0",
+      "direct": false
+    },
+    {
+      "name": "httpcore",
+      "version": "1.0.9",
+      "direct": false
+    },
+    {
+      "name": "httpcore2",
+      "version": "2.16.2",
+      "direct": false
+    },
+    {
+      "name": "httptools",
+      "version": "0.9.0",
+      "direct": false
+    },
+    {
+      "name": "httpx",
+      "version": "0.29.0",
+      "direct": true
+    },
+    {
+      "name": "httpx2",
+      "version": "2.16.2",
+      "direct": false
+    },
+    {
+      "name": "idna",
+      "version": "3.20",
+      "direct": false
+    },
+    {
+      "name": "jsonpatch",
+      "version": "1.48",
+      "direct": false
+    },
+    {
+      "name": "jsonpointer",
+      "version": "3.12",
+      "direct": false
+    },
+    {
+      "name": "langchain",
+      "version": "1.5.2",
+      "direct": true
+    },
+    {
+      "name": "langchain-core",
+      "version": "1.8.5",
+      "direct": true
+    },
+    {
+      "name": "langchain-protocol",
+      "version": "0.0.22",
+      "direct": false
+    },
+    {
+      "name": "langgraph",
+      "version": "1.2.24",
+      "direct": true
+    },
+    {
+      "name": "langgraph-checkpoint",
+      "version": "4.3.2",
+      "direct": false
+    },
+    {
+      "name": "langgraph-prebuilt",
+      "version": "1.1.3",
+      "direct": false
+    },
+    {
+      "name": "langgraph-sdk",
+      "version": "0.4.14",
+      "direct": false
+    },
+    {
+      "name": "langsmith",
+      "version": "0.16.2",
+      "direct": false
+    },
+    {
+      "name": "Mako",
+      "version": "1.4.3",
+      "direct": false
+    },
+    {
+      "name": "MarkupSafe",
+      "version": "3.0.4",
+      "direct": false
+    },
+    {
+      "name": "networkx",
+      "version": "3.7",
+      "direct": false
+    },
+    {
+      "name": "numpy",
+      "version": "2.5.5",
+      "direct": false
+    },
+    {
+      "name": "onnxruntime",
+      "version": "1.32.0",
+      "direct": false
+    },
+    {
+      "name": "opentelemetry-api",
+      "version": "1.45.2",
+      "direct": false
+    },
+    {
+      "name": "orjson",
+      "version": "3.13.0",
+      "direct": false
+    },
+    {
+      "name": "ormsgpack",
+      "version": "1.13.1",
+      "direct": false
+    },
+    {
+      "name": "packaging",
+      "version": "26.4",
+      "direct": false
+    },
+    {
+      "name": "pip",
+      "version": "24.0",
+      "direct": false
+    },
+    {
+      "name": "protobuf",
+      "version": "7.36.2",
+      "direct": false
+    },
+    {
+      "name": "psutil",
+      "version": "7.2.2",
+      "direct": false
+    },
+    {
+      "name": "psycopg",
+      "version": "3.3.9",
+      "direct": true
+    },
+    {
+      "name": "psycopg-binary",
+      "version": "3.3.9",
+      "direct": false
+    },
+    {
+      "name": "pyasn1",
+      "version": "0.6.5",
+      "direct": false
+    },
+    {
+      "name": "pycparser",
+      "version": "3.12",
+      "direct": false
+    },
+    {
+      "name": "pydantic",
+      "version": "2.14.4",
+      "direct": true
+    },
+    {
+      "name": "pydantic_core",
+      "version": "2.50.5",
+      "direct": false
+    },
+    {
+      "name": "pydantic-settings",
+      "version": "2.16.3",
+      "direct": true
+    },
+    {
+      "name": "pymupdf",
+      "version": "2.2",
+      "direct": true
+    },
+    {
+      "name": "pymupdf_layout",
+      "version": "2.2",
+      "direct": false
+    },
+    {
+      "name": "pymupdf4llm",
+      "version": "2.2",
+      "direct": false
+    },
+    {
+      "name": "pypdf",
+      "version": "6.21.4",
+      "direct": true
+    },
+    {
+      "name": "python-dotenv",
+      "version": "1.2.4",
+      "direct": false
+    },
+    {
+      "name": "python-jose",
+      "version": "3.5.0",
+      "direct": true
+    },
+    {
+      "name": "python-multipart",
+      "version": "0.0.34",
+      "direct": true
+    },
+    {
+      "name": "PyYAML",
+      "version": "6.0.4",
+      "direct": false
+    },
+    {
+      "name": "requests",
+      "version": "2.34.2",
+      "direct": false
+    },
+    {
+      "name": "requests-toolbelt",
+      "version": "1.0.0",
+      "direct": false
+    },
+    {
+      "name": "rsa",
+      "version": "4.9.1",
+      "direct": false
+    },
+    {
+      "name": "six",
+      "version": "1.17.0",
+      "direct": false
+    },
+    {
+      "name": "sniffio",
+      "version": "1.3.1",
+      "direct": false
+    },
+    {
+      "name": "SQLAlchemy",
+      "version": "2.1.9",
+      "direct": true
+    },
+    {
+      "name": "starlette",
+      "version": "1.10.0",
+      "direct": false
+    },
+    {
+      "name": "tabulate",
+      "version": "0.10.0",
+      "direct": false
+    },
+    {
+      "name": "tenacity",
+      "version": "9.2.1",
+      "direct": false
+    },
+    {
+      "name": "truststore",
+      "version": "0.10.5",
+      "direct": false
+    },
+    {
+      "name": "typing_extensions",
+      "version": "4.16.0",
+      "direct": false
+    },
+    {
+      "name": "typing-inspection",
+      "version": "0.4.5",
+      "direct": false
+    },
+    {
+      "name": "urllib3",
+      "version": "2.8.0",
+      "direct": false
+    },
+    {
+      "name": "uuid_utils",
+      "version": "0.19.0",
+      "direct": false
+    },
+    {
+      "name": "uvicorn",
+      "version": "0.54.0",
+      "direct": true
+    },
+    {
+      "name": "uvloop",
+      "version": "0.23.0",
+      "direct": false
+    },
+    {
+      "name": "watchfiles",
+      "version": "1.3.0",
+      "direct": false
+    },
+    {
+      "name": "websockets",
+      "version": "17.4",
+      "direct": false
+    },
+    {
+      "name": "xxhash",
+      "version": "4.1.0",
+      "direct": false
+    },
+    {
+      "name": "zstandard",
+      "version": "0.25.0",
+      "direct": false
+    }
+  ],
+  "nodeLock": [
+    {
+      "path": "node_modules/@babel/code-frame",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@babel/compat-data",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@babel/core",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@babel/generator",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@babel/helper-compilation-targets",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@babel/helper-globals",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@babel/helper-module-imports",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@babel/helper-module-transforms",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@babel/helper-plugin-utils",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@babel/helper-string-parser",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@babel/helper-validator-identifier",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@babel/helper-validator-option",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@babel/helpers",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@babel/parser",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@babel/plugin-transform-react-jsx-self",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@babel/plugin-transform-react-jsx-source",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@babel/template",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@babel/traverse",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@babel/types",
+      "version": "7.29.7",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/aix-ppc64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/android-arm",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/android-arm64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/android-x64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/darwin-arm64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/darwin-x64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/freebsd-arm64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/freebsd-x64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/linux-arm",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/linux-arm64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/linux-ia32",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/linux-loong64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/linux-mips64el",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/linux-ppc64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/linux-riscv64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/linux-s390x",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/linux-x64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/netbsd-arm64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/netbsd-x64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/openbsd-arm64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/openbsd-x64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/openharmony-arm64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/sunos-x64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/win32-arm64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/win32-ia32",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@esbuild/win32-x64",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@fontsource-variable/inter",
+      "version": "5.3.0",
+      "direct": true,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@jridgewell/gen-mapping",
+      "version": "0.3.13",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@jridgewell/remapping",
+      "version": "2.3.5",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@jridgewell/resolve-uri",
+      "version": "3.1.2",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@jridgewell/sourcemap-codec",
+      "version": "1.5.5",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@jridgewell/trace-mapping",
+      "version": "0.3.31",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rolldown/pluginutils",
+      "version": "1.0.0-beta.38",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-android-arm-eabi",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-android-arm64",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-darwin-arm64",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-darwin-x64",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-freebsd-arm64",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-freebsd-x64",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-linux-arm-gnueabihf",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-linux-arm-musleabihf",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-linux-arm64-gnu",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-linux-arm64-musl",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-linux-loong64-gnu",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-linux-loong64-musl",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-linux-ppc64-gnu",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-linux-ppc64-musl",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-linux-riscv64-gnu",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-linux-riscv64-musl",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-linux-s390x-gnu",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-linux-x64-gnu",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-linux-x64-musl",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-openbsd-x64",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-openharmony-arm64",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-win32-arm64-msvc",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-win32-ia32-msvc",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-win32-x64-gnu",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@rollup/rollup-win32-x64-msvc",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@types/babel__core",
+      "version": "7.20.5",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@types/babel__generator",
+      "version": "7.27.0",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@types/babel__template",
+      "version": "7.4.4",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@types/babel__traverse",
+      "version": "7.28.0",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@types/estree",
+      "version": "1.0.9",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@types/react",
+      "version": "19.3.0",
+      "direct": true,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@types/react-dom",
+      "version": "19.3.0",
+      "direct": true,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-aix-ppc64",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-darwin-arm64",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-darwin-x64",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-freebsd-arm64",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-freebsd-x64",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-linux-arm",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-linux-arm64",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-linux-loong64",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-linux-mips64el",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-linux-ppc64",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-linux-riscv64",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-linux-s390x",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-linux-x64",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-netbsd-arm64",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-netbsd-x64",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-openbsd-arm64",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-openbsd-x64",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-sunos-x64",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-win32-arm64",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@typescript/typescript-win32-x64",
+      "version": "7.0.2",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/@vitejs/plugin-react",
+      "version": "5.0.4",
+      "direct": true,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/baseline-browser-mapping",
+      "version": "2.10.42",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/browserslist",
+      "version": "4.28.5",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/caniuse-lite",
+      "version": "1.0.30001803",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/convert-source-map",
+      "version": "2.0.0",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/csstype",
+      "version": "3.2.4",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/debug",
+      "version": "4.4.3",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/electron-to-chromium",
+      "version": "1.5.389",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/esbuild",
+      "version": "0.25.12",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/escalade",
+      "version": "3.2.0",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/fdir",
+      "version": "6.5.0",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/fsevents",
+      "version": "2.3.3",
+      "direct": false,
+      "optional": true,
+      "development": false
+    },
+    {
+      "path": "node_modules/gensync",
+      "version": "1.0.0-beta.2",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/js-tokens",
+      "version": "4.0.0",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/jsesc",
+      "version": "3.1.0",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/json5",
+      "version": "2.2.3",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/lru-cache",
+      "version": "5.1.1",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/lucide-react",
+      "version": "1.75.0",
+      "direct": true,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/ms",
+      "version": "2.1.3",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/nanoid",
+      "version": "3.3.15",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/node-releases",
+      "version": "2.0.50",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/picocolors",
+      "version": "1.1.1",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/picomatch",
+      "version": "4.0.5",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/postcss",
+      "version": "8.5.16",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/react",
+      "version": "19.2.0",
+      "direct": true,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/react-dom",
+      "version": "19.2.0",
+      "direct": true,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/react-refresh",
+      "version": "0.17.0",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/rollup",
+      "version": "4.62.2",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/scheduler",
+      "version": "0.27.0",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/semver",
+      "version": "6.3.1",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/source-map-js",
+      "version": "1.2.1",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/tinyglobby",
+      "version": "0.2.17",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/typescript",
+      "version": "7.0.2",
+      "direct": true,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/update-browserslist-db",
+      "version": "1.2.3",
+      "direct": false,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/vite",
+      "version": "6.4.2",
+      "direct": true,
+      "optional": false,
+      "development": false
+    },
+    {
+      "path": "node_modules/yallist",
+      "version": "3.1.1",
+      "direct": false,
+      "optional": false,
+      "development": false
+    }
+  ],
+  "containerTags": [
+    "node:24-bookworm-slim",
+    "python:3.12-slim-bookworm"
+  ]
+}

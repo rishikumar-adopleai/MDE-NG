@@ -68,6 +68,8 @@ From `frontend`, run `npm run test:workspace`, `npm run test:intake`, `npm run t
 
 ## Engineering alignment and remaining risks
 
+[Layer 6 verification](SECURITY_LAYER_06.md) adds constrained model execution, output and citation validation, and independently enforceable disablement. L5-R01 indirect identifiers, L5-R02 trusted subprocess aggregate access and L5-R04 provider tenant and contractual approval remain open.
+
 - Field projection, least privilege and data-purpose restrictions align with OWASP API3 and NIST SP 800-53 AC-3, AC-6, PT-2 and PT-3. The data inventory follows the confidentiality approach of NIST SP 800-122. [OWASP API3](https://api-security.owasp.org/editions/2023/en/0xa3-broken-object-property-level-authorization/), [NIST SP 800-53](https://csrc.nist.gov/pubs/sp/800/53/r5/upd1/final), [NIST SP 800-122](https://csrc.nist.gov/pubs/sp/800/122/final).
 - Sanitized event content supports AU-3, OWASP logging guidance and mitigation of CWE-532. Audit storage protection and retention under AU-9 and SI-12 depend on hosting, records policy and privileged access controls. [OWASP Logging Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html).
 - The trusted Node workflow writer still receives aggregate state for cross-stage commands. It runs with a reduced environment and controlled output. True state isolation, cross-database revocation atomicity and uniform privacy event coverage remain open.

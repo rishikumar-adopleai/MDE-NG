@@ -1,5 +1,7 @@
 .qa-report {
+  --qa-report-inset: clamp(12px, 1.4vw, 18px);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   min-width: 0;
 }
@@ -111,6 +113,11 @@
   padding: 0;
 }
 
+.qa-source-list-inline {
+  max-height: none;
+  overflow: visible;
+}
+
 .qa-source-list .qa-source-button {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
@@ -168,7 +175,8 @@
   align-items: center;
 }
 
-.qa-signed-fields {
+.qa-signed-fields,
+.qa-report .qa-clinician-summary {
   margin: 12px 0 0;
   border: 1px solid var(--intake-line);
   border-radius: 9px;
@@ -179,7 +187,7 @@
 }
 
 .qa-signed-fields > div {
-  padding: 12px clamp(12px, 1.4vw, 18px);
+  padding: 12px var(--qa-report-inset);
 }
 
 .qa-signed-fields > div + div {
@@ -190,10 +198,55 @@
   font-weight: 700;
 }
 
-.qa-signed-fields dd {
-  margin: 4px 0 0;
+.qa-signed-fields dd,
+.qa-clinician-summary-body p {
   max-width: 100ch;
   white-space: pre-wrap;
+}
+
+.qa-signed-fields dd {
+  margin: 4px 0 0;
+}
+
+.qa-report .qa-clinician-summary {
+  padding: 0;
+}
+
+.qa-clinician-summary summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  padding: 10px var(--qa-report-inset);
+  border-radius: inherit;
+  list-style: none;
+}
+
+.qa-clinician-summary summary::-webkit-details-marker {
+  display: none;
+}
+
+.qa-clinician-summary summary svg {
+  flex: none;
+}
+
+.qa-clinician-summary[open] summary svg {
+  transform: rotate(180deg);
+}
+
+.qa-clinician-summary summary:focus-visible {
+  outline: 2px solid var(--intake-accent);
+  outline-offset: -2px;
+}
+
+.qa-clinician-summary-body {
+  border-top: 1px solid var(--intake-line);
+  padding: 12px var(--qa-report-inset);
+}
+
+.qa-clinician-summary-body p {
+  margin: 0;
 }
 
 .qa-signed-fields .qa-prior-value {

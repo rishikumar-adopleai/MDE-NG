@@ -246,7 +246,12 @@ def _parse_iso_date(raw: str | None) -> datetime | None:
         return None
 
 
-def detect_claim_programs(esr: dict, veteran: dict, contentions: list[dict]) -> dict[str, Any]:
+def detect_claim_programs(
+    esr: dict,
+    veteran: dict,
+    contentions: list[dict],
+    documents: list[dict] | None = None,
+) -> dict[str, Any]:
     """Evaluate RFP special program rules: BDD/IDES SHA (5.1.2), BVA Remands (5.1.1.2), TERA (5.1.2.1), International (5.1.3)."""
     instructions = (esr.get("specialInstructions") or "").casefold()
     program = ((esr.get("examManagement") or {}).get("program") or esr.get("schedulingProgram") or "").casefold()
@@ -315,6 +320,21 @@ def detect_claim_programs(esr: dict, veteran: dict, contentions: list[dict]) -> 
             "severity": "warning",
             "text": "BVA Remand indicator present: preserve VA-requested DBQs and remand instructions; structured authorization is required for scope changes.",
         })
+    doc_blob = " ".join(
+        f"{d.get('title') or ''} {d.get('sourceReference') or ''}"
+        for d in (documents or [])
+    ).casefold()
+    has_dd2807 = any(
+        "2807-1" in (str(d.get("title") or "") + " " + str(d.get("sourceReference") or "")).lower()
+        or "report of medical history" in (str(d.get("title") or "") + " " + str(d.get("sourceReference") or "")).lower()
+        for d in (documents or [])
+    )
+    has_prior_service = bool(
+        esr.get("hasPriorService")
+        or veteran.get("hasPriorService")
+        or re.search(r"\bprior\s+(?:active\s+)?service\b", f"{esr_blob} {doc_blob}")
+    )
+
     if is_bdd_ides:
         if rad_status in {"missing", "invalid"}:
             notices.append({
@@ -322,24 +342,39 @@ def detect_claim_programs(esr: dict, veteran: dict, contentions: list[dict]) -> 
                 "severity": "warning",
                 "text": "BDD/IDES indicator present without a valid Release from Active Duty (RAD) date: authorized review required to determine SHA vs General Medical DBQ.",
             })
+        elif rad_status == "pre-discharge":
+            notices.append({
+                "rule": "RFP 5.1.2 · BDD / IDES Pre-Discharge Assessment",
+                "severity": "info",
+                "text": (
+                    f"BDD/IDES (pre-discharge, RAD {rad_raw[:10]}): Separation Health Assessment (SHA) DBQ is required; "
+                    + ("DD Form 2807-1 is of record for clinician review." if has_dd2807 else "verify and review DD Form 2807-1 if of record. General Medical C&P is only permitted after RAD.")
+                ),
+            })
         else:
             notices.append({
-                "rule": "RFP 5.1.2 · BDD / IDES Assessment",
+                "rule": "RFP 5.1.2 · BDD / IDES Post-Discharge Assessment",
                 "severity": "info",
-                "text": f"BDD/IDES ({rad_status}, RAD {rad_raw[:10]}): {bdd_assessment} rules apply per RFP 5.1.2.",
+                "text": f"BDD/IDES (post-discharge, past RAD {rad_raw[:10]}): General Medical DBQ rules apply per RFP 5.1.2.",
             })
     if is_tera_confirmed:
-        if is_bdd_ides:
-            program_conflicts.append("BDD/IDES pre-discharge TERA exception may override standard TERA Medical Opinion requirement.")
-        notices.append({
-            "rule": "RFP 5.1.2.1 · Confirmed TERA Indicator",
-            "severity": "info",
-            "text": (
-                "Pre-discharge TERA medical-opinion exception may apply under BDD/IDES guidelines."
-                if is_bdd_ides else
-                "Authoritative TERA indicator present: verify whether a Medical Opinion DBQ is ordered by VA."
-            ),
-        })
+        tera_pre_discharge_exception = bool(is_bdd_ides and rad_status == "pre-discharge" and not has_prior_service)
+        if tera_pre_discharge_exception:
+            notices.append({
+                "rule": "RFP 5.1.2.1 · MDEO Pre-Discharge TERA Exception",
+                "severity": "info",
+                "text": "Pre-discharge Service Member (current period of service, no prior service): document the MDEO pre-discharge TERA exception rather than placing a VA clarification hold.",
+            })
+        else:
+            notices.append({
+                "rule": "RFP 5.1.2.1 · Confirmed TERA Indicator",
+                "severity": "info",
+                "text": (
+                    "Pre-discharge TERA medical-opinion exception may apply under BDD/IDES guidelines."
+                    if is_bdd_ides else
+                    "Authoritative TERA indicator present: verify whether a Medical Opinion DBQ is ordered by VA."
+                ),
+            })
     elif tera_keyword_only:
         notices.append({
             "rule": "RFP 5.1.2.1 · Unconfirmed Exposure Mention",
@@ -361,6 +396,9 @@ def detect_claim_programs(esr: dict, veteran: dict, contentions: list[dict]) -> 
         "isBddIdes": is_bdd_ides,
         "radDate": rad_raw,
         "radStatus": rad_status,
+        "hasDd2807": has_dd2807,
+        "hasPriorService": has_prior_service,
+        "teraPreDischargeException": bool(is_tera_confirmed and is_bdd_ides and rad_status == "pre-discharge" and not has_prior_service),
         "bddRecommendedAssessment": bdd_assessment,
         "isBvaRemand": is_bva_remand,
         "remandDirectives": remand_directives,
@@ -673,6 +711,17 @@ def analyze_evidence_gaps_and_pathway(
 
     # Evaluate ACE eligibility dynamically (never hardcoded unconditionally)
     ace_eligible = False
+    has_dated_objective_measurements = any(
+        bool(f.get("measurements")) and bool(f.get("clinicalDate"))
+        for f in matched_facts
+    )
+    has_mdeo_exceptional_ace = bool(
+        contention.get("mdeoExceptionalCriteria")
+        or (
+            isinstance(contention.get("aceAuthorizationRationale"), str)
+            and "exceptional" in contention["aceAuthorizationRationale"].lower()
+        )
+    )
     if va_specified_pathway == "ace-records-review":
         ace_eligible = True
         ace_reason = "VA Examination Request instructions explicitly specify ACE records review."
@@ -687,12 +736,16 @@ def analyze_evidence_gaps_and_pathway(
     elif pathway_states.get("ace-records-review") == "prohibited":
         ace_reason = f"Prohibited: {reg['title']} requires physical examination or direct testing ({reg['sourceReference']})."
     elif pathway_states.get("ace-records-review") in {"conditional", "unverified"} and not has_blocking_gap and matched_pages:
-        ace_eligible = True
-        ace_reason = (
-            f"Potentially ACE-eligible ({reg['sourceReference']}); requires explicit clinician authorization."
-            if pathway_states.get("ace-records-review") == "conditional"
-            else "ACE rules unverified in MDEO Handbook; requires authorized clinical review."
-        )
+        if has_dated_objective_measurements or has_mdeo_exceptional_ace:
+            ace_eligible = True
+            ace_reason = (
+                f"Potentially ACE-eligible ({reg['sourceReference']}); requires explicit clinician authorization."
+                if pathway_states.get("ace-records-review") == "conditional"
+                else "ACE rules unverified in MDEO Handbook; requires authorized clinical review."
+            )
+        else:
+            ace_eligible = False
+            ace_reason = "ACE blocked: requires dated objective clinical measurements (or documented MDEO exceptional-circumstance criteria) in addition to clinician authorization."
     elif pathway_states.get("ace-records-review") in {"conditional", "unverified"}:
         ace_reason = "ACE deferred: attach cohesive readable clinical evidence without missing physical measurements first."
     else:
@@ -823,10 +876,19 @@ def analyze_evidence_gaps_and_pathway(
             "recommendedAction": "Authorized clinical reviewer must verify examiner qualifications and pathway or request VA clarification.",
         })
 
+    is_mst_5502 = bool(
+        re.search(
+            r"\b(mst|military\s+sexual\s+trauma|sexual\s+assault|sexual\s+harassment|5502)\b",
+            f"{contention.get('title', '')} {contention.get('claimantInstructions', '')} {esr.get('specialInstructions', '')}",
+            re.IGNORECASE,
+        )
+    )
     return {
         "evidenceGaps": gaps,
         "contradictions": contradictions,
         "suggestedDiagnostics": suggested_diagnostics,
+        "isMst5502": is_mst_5502,
+        "hasDatedObjectiveMeasurements": has_dated_objective_measurements,
         "vaSpecifiedPathway": va_specified_pathway,
         "permittedModalities": permitted_modalities,
         "pathwayStates": pathway_states,

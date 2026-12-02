@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings, settings
 from app.models import WorkspaceSnapshot
+from app.security.ai.runtime import execution_scope
 from app.security.documents.budget import document_budget, remaining_seconds
 from app.security.documents.policy import validate_document
 from app.security.documents.storage import restrict_evidence_projection
@@ -30,7 +31,6 @@ from app.services.accounts import (
 from app.services.intake_processing import (
     AgenticModelRouter,
     ModelDisclosureDenied,
-    model_disclosure_check,
 )
 from app.services.intake_store import add_case
 from app.services.workspace_store import WORKSPACE_ID, empty_workspace
@@ -209,11 +209,12 @@ class ModelPrivacyTests(unittest.TestCase):
 
     @contextmanager
     def disclosure(self, authorized):
-        token = model_disclosure_check.set(authorized)
-        try:
+        with execution_scope(
+            "workspace.review_stage", actor="synthetic-actor", role="staff", esr_id="case",
+            organization="synthetic-org", evidence_version="test-version",
+            authorized=authorized, permission="triage:prepare",
+        ):
             yield
-        finally:
-            model_disclosure_check.reset(token)
 
     @staticmethod
     def response(content):
@@ -245,7 +246,7 @@ class ModelPrivacyTests(unittest.TestCase):
 
         with (
             self.disclosure(lambda: True),
-            patch("httpx.Client.post", side_effect=post) as request,
+            patch("app.services.intake_processing._bounded_post", side_effect=post) as request,
         ):
             output = self.router._call_azure(
                 "stage_review", {}, "Fixed instruction", self.src, 100
@@ -314,7 +315,7 @@ class ModelPrivacyTests(unittest.TestCase):
             config = patch.multiple(settings, **values) if values else nullcontext()
             with self.subTest(values=values), config, self.disclosure(check):
                 with (
-                    patch("httpx.Client.post") as request,
+                    patch("app.services.intake_processing._bounded_post") as request,
                     self.assertRaises(ModelDisclosureDenied),
                 ):
                     self.router._call_azure(
@@ -326,7 +327,8 @@ class ModelPrivacyTests(unittest.TestCase):
         with (
             self.disclosure(lambda: True),
             patch(
-                "httpx.Client.post", return_value=self.response({"text": "DOB 1900-01-01"})
+                "app.services.intake_processing._bounded_post",
+                return_value=self.response({"text": "DOB 1900-01-01"}),
             ) as request,
             self.assertLogs(http_fixture.EVENT_LOG, level="WARNING") as log,
         ):
@@ -342,7 +344,8 @@ class ModelPrivacyTests(unittest.TestCase):
         with (
             self.disclosure(Mock(side_effect=[True, True, False])),
             patch(
-                "httpx.Client.post", return_value=self.response({"text": "Clinical summary"})
+                "app.services.intake_processing._bounded_post",
+                return_value=self.response({"text": "Clinical summary"}),
             ) as request,
         ):
             with self.assertRaises(ModelDisclosureDenied):

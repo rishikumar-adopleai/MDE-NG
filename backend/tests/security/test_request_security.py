@@ -635,6 +635,82 @@ class SecurityHttpTests(unittest.TestCase):
             pipeline.assert_not_called()
         self.assertEqual(self.snapshot_counts(), (0, 0, 0))
 
+    def test_layer7_real_runner_clinical_signing_and_independent_qa(self):
+        from security.test_layer7_workflow import fixture
+
+        clinician = create_account("layer7-clinician@example.invalid", PASSWORD, role="clinician")
+        reviewer = create_account("layer7-qa@example.invalid", PASSWORD, role="qa")
+        self.sign_in(actor=clinician)
+        qa_client = self.new_client(self.app, ip="127.0.0.2")
+        self.sign_in(qa_client, reviewer)
+        with Session(self.engine) as db:
+            state = fixture()
+            state["contentionsById"]["contention-a"]["evidenceDocumentIds"] = []
+            self.assign_fixture(db, clinician, "case-a")
+            db.add_all([
+                StaffOrganizationMembership(account_id=reviewer, organization_id="fixture-org"),
+                CaseAccessGrant(account_id=reviewer, esr_id="case-a", organization_id="fixture-org",
+                                granted_by="fixture-admin"),
+                Stage3Examiner(examiner_id="examiner", doctor_name="Synthetic Examiner"),
+                ExaminerIdentityBinding(account_id=clinician, examiner_id="examiner", verified_by="fixture-admin"),
+                WorkspaceSnapshot(id=WORKSPACE_ID, revision=0, state=state),
+            ])
+            db.commit()
+
+        clinician_csrf = self.csrf_headers()
+        qa_csrf = self.csrf_headers(qa_client)
+
+        def command(client, csrf, action, args, revision, key=None):
+            return client.post("/api/workspace/commands", headers={
+                **csrf, "Idempotency-Key": key or str(uuid4()), "If-Match": str(revision),
+            }, json={"action": action, "args": args, "revision": revision})
+
+        data = {"history": "Synthetic history", "findings": "Synthetic findings", "rationale": "Synthetic rationale"}
+        saved = command(self.client, clinician_csrf, "saveDBQDraft", ["dbq-a", data], 0)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        attestation = {"versionId": "version-a", "draftRevision": 2, "confirmed": True}
+        sign_key = str(uuid4())
+        with self.assertLogs("mde_ng.workflow_integrity", level="INFO") as event:
+            signed = command(self.client, clinician_csrf, "completeClinicalReview", ["dbq-a", attestation], 1, sign_key)
+        self.assertEqual(signed.status_code, 200, signed.text)
+        self.assertIn(signed.headers["X-Request-ID"], event.output[0])
+        self.assertNotIn("Synthetic history", event.output[0])
+        review = signed.json()["value"]["entityId"]
+        self.assertEqual(command(self.client, clinician_csrf, "completeClinicalReview",
+                                 ["dbq-a", attestation], 1, sign_key).status_code, 200)
+        self.assertEqual(command(self.client, clinician_csrf, "completeClinicalReview",
+                                 ["dbq-a", attestation], 2, sign_key).status_code, 409)
+        self.assertEqual(command(self.client, clinician_csrf, "saveDBQDraft", ["dbq-a", data], 1).status_code, 409)
+        with Session(self.engine) as db:
+            state = get_state(db)
+            self.assertEqual(state["revision"], 2)
+            self.assertEqual(state["dbqVersionsById"]["version-a"]["clinicalAttestation"]["actorId"], clinician)
+        note = {"title": "Synthetic discrepancy", "sectionReference": "Examination",
+                "severity": "blocking", "issueCategory": "evidence-consistency", "comment": "Check the source note."}
+        found = command(qa_client, qa_csrf, "addQAFinding", [review, note], 2)
+        self.assertEqual(found.status_code, 200, found.text)
+        referred = command(qa_client, qa_csrf, "requestCorrection",
+                           [found.json()["value"]["findingId"], "Address the synthetic discrepancy."], 3)
+        self.assertEqual(referred.status_code, 200, referred.text)
+        corrected = command(self.client, clinician_csrf, "resubmitCorrection", ["dbq-a", data], 4)
+        self.assertEqual(corrected.status_code, 200, corrected.text)
+        with Session(self.engine) as db:
+            state = get_state(db)
+            dbq = state["dbqsById"]["dbq-a"]
+            new = state["dbqVersionsById"][dbq["currentVersionId"]]
+            self.assertNotEqual(new["id"], "version-a")
+            self.assertEqual(new["parentVersionId"], "version-a")
+            self.assertNotIn("clinicalAttestation", new)
+            self.assertEqual(dbq["signedVersionId"], "version-a")
+        wrong = command(self.client, clinician_csrf, "completeClinicalReview", ["dbq-a", attestation], 5)
+        self.assertEqual(wrong.status_code, 409, wrong.text)
+        new_attestation = {"confirmed": True, "versionId": new["id"], "draftRevision": new["version"]}
+        second = command(self.client, clinician_csrf, "completeClinicalReview", ["dbq-a", new_attestation], 5)
+        self.assertEqual(second.status_code, 200, second.text)
+        disposed = command(qa_client, qa_csrf, "resolveQAFinding",
+                           [found.json()["value"]["findingId"], "Reviewed the new synthetic revision."], 6)
+        self.assertEqual(disposed.status_code, 200, disposed.text)
+
     def test_valid_intake_multipart_and_idempotent_command(self):
         self.sign_in()
         csrf = self.csrf_headers()

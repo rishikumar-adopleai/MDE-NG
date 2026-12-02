@@ -33,6 +33,8 @@ _SOURCE_FIELDS = {
     ),
     "stage5_qa_clinical_audit": frozenset({"sourceId", "text"}),
 }
+PRACTICE_TRIAGE_SCHEMA = "triage_practice_summary"
+PRACTICE_TRIAGE_FIELDS = frozenset({"requestedExams", "linkedDocuments", "matchedContentions"})
 _QA_FIELDS = frozenset(
     {
         "batchIndex",
@@ -85,11 +87,14 @@ _REFERENCES = frozenset(
         "evidenceIds",
         "validSourceIds",
         "citation",
+        "citationLabels",
         "label",
         "sourceRefs",
     }
 )
-_OUTPUT_REFERENCES = frozenset({"source_ids", "sourceIds", "citationLabels", "contentionId"})
+_OUTPUT_REFERENCES = frozenset({
+    "source_ids", "sourceIds", "citationLabels", "contentionId", "citations",
+})
 _UNRELATED_ID = re.compile(r"(?i)\b(?:esr|vet|claimant|doc|user|acct)-[0-9a-z][0-9a-z_-]{3,}")
 
 
@@ -128,6 +133,15 @@ def model_case_allowed(state: dict, esr_id: str) -> bool:
     return bool(visited)
 
 
+def practice_triage_summary_allowed(esr: dict) -> bool:
+    return (
+        esr.get("isSimulated") is True
+        and bool(esr.get("practiceScenario"))
+        and not esr.get("linkedOriginalEsrId")
+        and not (esr.get("reworkDetails") or {}).get("originalEsrId")
+    )
+
+
 @contextmanager
 def model_privacy_scope(actor: str, state: dict):
     names = set()
@@ -156,6 +170,10 @@ def _deny(reason: str, *, output: bool = False) -> None:
         scope.actor if scope else None,
         outcome="failure",
     )
+    from app.security.audit.storage import observe
+
+    observe("privacy.denied", "model_output_rejected" if output else "model_input_rejected",
+            reason=reason, actor=scope.actor if scope else None)
     raise PrivacyDisclosureDenied(reason)
 
 
@@ -220,6 +238,16 @@ def prepare_model_input(
     url: str, approved: list[str], purpose: str, sources: list[dict]
 ) -> list[dict]:
     scope = _model_scope_for_url(url, approved)
+    if purpose == PRACTICE_TRIAGE_SCHEMA:
+        scope.aliases.clear()
+        if len(sources) != 1 or not isinstance(sources[0], dict):
+            _deny("model_context_shape_unapproved")
+        counts = sources[0]
+        if counts.keys() != PRACTICE_TRIAGE_FIELDS or any(
+            type(value) is not int or not 0 <= value <= 256 for value in counts.values()
+        ) or counts["matchedContentions"] > counts["requestedExams"]:
+            _deny("model_context_shape_unapproved")
+        return [dict(counts)]
     fields = _SOURCE_FIELDS.get(purpose)
     if not fields or not sources or len(sources) > 256:
         _deny("model_purpose_or_context_unapproved")
@@ -324,9 +352,10 @@ def protect_model_output(raw: str) -> str:
         if isinstance(value, list):
             return [validate(item, depth + 1, field_name) for item in value]
         if isinstance(value, str):
-            if field_name in _OUTPUT_REFERENCES and value in reverse:
-                # Restore only exact references issued in this authorized disclosure.
-                return reverse[value]
+            if field_name in _OUTPUT_REFERENCES:
+                if value in reverse:
+                    return reverse[value]
+                _deny("model_output_unissued_reference", output=True)
             if value != _clean_string(value, scope):
                 _deny("model_output_sensitive_text", output=True)
         return value
@@ -334,7 +363,11 @@ def protect_model_output(raw: str) -> str:
     return json.dumps(validate(result), ensure_ascii=False)
 
 
-def invoke_private(runnable, inputs):
+def invoke_private(runnable, inputs, *, graph_state=None):
     # LangChain and LangGraph otherwise honor tracing inherited from the ambient environment.
     with tracing_context(enabled=False):
+        if graph_state is not None:
+            if inputs.keys() - graph_state.__annotations__.keys():
+                raise ValueError("Unexpected AI graph input field.")
+            return runnable.invoke(inputs, config={"recursion_limit": 12})
         return runnable.invoke(inputs)

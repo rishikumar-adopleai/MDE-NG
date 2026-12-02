@@ -147,6 +147,7 @@ PERMISSION_CATALOG = frozenset({
     "account:provision", "account:manage", "permission:manage",
     "assignment:manage", "ai:review",
     "privacy:export", "privacy:model:disclose",
+    "audit:read:security", "audit:read:clinical", "audit:export",
 })
 
 PERMISSIONS = PERMISSION_CATALOG | frozenset(

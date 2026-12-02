@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from app.api.workspace import workspace_reader
 from app.core.database import get_db
 from app.core.security import CurrentUser
+from app.security.audit.capture import prepared
 from app.security.errors import PublicError
 from app.security.authorization import project_workspace, require_case_access
 from app.security.privacy import PrivateJSONResponse
@@ -32,6 +33,9 @@ def list_cases(query: str = "", stage: str | None = None, status: str | None = N
         cases = [item for item in cases if item.get("id") in case_ids]
     if status:
         cases = [item for item in cases if item.get("intakeStatus") == status]
+    prepared(db, _user, "case_list", state={
+        "revision": state["revision"], "esrsById": {item["id"]: item for item in cases},
+    })
     return {"items": cases, "count": len(cases), "filters": {"stage": stage}}
 
 
@@ -43,6 +47,7 @@ def get_case(esr_id: str, db: Session = Depends(get_db), _user: CurrentUser = De
     esr = scoped.get("esrsById", {}).get(esr_id)
     if not esr:
         raise PublicError(status_code=404, detail="Case not found.")
+    prepared(db, _user, "case_detail", esr=esr_id)
     return {"esr": esr, "veteran": scoped.get("veteransById", {}).get(esr.get("veteranId")),
             "contentions": [scoped.get("contentionsById", {}).get(item_id) for item_id in esr.get("contentionIds", [])],
             "workItems": [item for item in scoped.get("workItemsById", {}).values() if item.get("esrId") == esr_id]}

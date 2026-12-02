@@ -1,0 +1,24 @@
+{
+  "roles": [
+    "staff",
+    "admin",
+    "va",
+    "claimant"
+  ],
+  "database": "isolated synthetic SQLite",
+  "accountVerified": 13,
+  "workspaceVerified": 26,
+  "externalCheckpointCompared": false,
+  "completedActions": [
+    "sign-in",
+    "scoped VA and Claimant portals",
+    "portal logout",
+    "authorized original download",
+    "scheduling commit",
+    "clinical draft commit",
+    "audit search and export",
+    "audit access denial",
+    "development workspace switch",
+    "permission revocation"
+  ]
+}

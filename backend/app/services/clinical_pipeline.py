@@ -11,6 +11,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import settings
+from app.security.ai.runtime import external_provider_configured
 from app.services.agent_prompts import (
     STAGE4_EXTRACTION_PROMPT,
     STAGE4_VALIDATION_AND_REVIEW_PROMPT,
@@ -629,22 +630,29 @@ def run_clinical_pipeline(
     dbq = state.get("dbqsById", {}).get(dbq_id)
     if not dbq:
         raise ValueError(f"DBQ '{dbq_id}' not found.")
+    esr_id = dbq["esrId"]
     exam = state.get("examinationsById", {}).get(dbq["examinationId"]) or {}
+    if exam.get("esrId") != esr_id:
+        exam = {}
     esr = state.get("esrsById", {}).get(dbq["esrId"]) or {}
     veteran = state.get("veteransById", {}).get(esr.get("veteranId")) or {}
     contentions = [state.get("contentionsById", {}).get(cid) for cid in dbq.get("contentionIds", []) if cid in state.get("contentionsById", {})]
     requirements = [state.get("examinationRequirementsById", {}).get(rid) for rid in exam.get("requirementIds", []) if rid in state.get("examinationRequirementsById", {})]
-    diag_orders = [state.get("diagnosticOrdersById", {}).get(oid) for oid in exam.get("diagnosticOrderIds", []) if oid in state.get("diagnosticOrdersById", {})]
+    orders = state.get("diagnosticOrdersById", {})
+    diag_orders = [orders[oid] for oid in exam.get("diagnosticOrderIds", [])
+                   if (orders.get(oid) or {}).get("esrId") == esr_id]
+    results = state.get("diagnosticResultsById", {})
     diag_results = [
-        state.get("diagnosticResultsById", {}).get(rid)
+        results[rid]
         for o in diag_orders
         for rid in o.get("resultIds", [])
-        if rid in state.get("diagnosticResultsById", {})
+        if (results.get(rid) or {}).get("esrId") == esr_id
+        and results[rid].get("orderId") == o.get("id")
     ]
     dossier = (state.get("triageDossiersByEsrId") or {}).get(dbq["esrId"])
 
     if allow_llm is None:
-        allow_llm = settings.intake_provider == "azure-openai"
+        allow_llm = external_provider_configured()
 
     initial: ClinicalGraphState = {
         "mode": mode,
@@ -664,7 +672,7 @@ def run_clinical_pipeline(
     }
     from app.security.privacy_model import invoke_private
 
-    return invoke_private(_CLINICAL_GRAPH, initial)
+    return invoke_private(_CLINICAL_GRAPH, initial, graph_state=ClinicalGraphState)
 
 
 def ensure_clinical_records_for_exam(state: dict, exam: dict, req: dict, now: str) -> list[str]:

@@ -111,6 +111,8 @@ The Layer 1 and 2 baseline reported 96 backend and 28 frontend tests. The verifi
 
 Layer 5 follow-up evidence is documented in [Security Layer 5](SECURITY_LAYER_05.md). F-03 adds per-purpose model inputs and live disclosure checks. F-05 adds explicit HTTPS origins on both transports and blocks ambient proxy use. F-09 adds browser response invalidation and cleared component state when the visible scope shrinks. F-11 remains open for the trusted Node mutation engine. F-13 adds privacy export and model denial events. Hosting controls, offline-tab revocation and uniform decision logging remain open.
 
+[Layer 6 verification](SECURITY_LAYER_06.md) adds operation and evidence binding, leased worker and publication guards, equivalent provider limits and correlated AI events for F-03 through F-06 and F-13. F-10 gains strict AI request and output boundaries plus dedicated Intake review disposition. General command validation, cross-store revocation and aggregate Node state exposure under F-11 remain open.
+
 Finding descriptions and original severity are in the [Layer 1 and 2 architecture baseline](SECURITY_ARCHITECTURE_BASELINE_L01_L02.md).
 
 | Finding | Closure status | Evidence and remaining scope |

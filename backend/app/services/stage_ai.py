@@ -13,7 +13,7 @@ from app.services.agent_prompts import (
 from app.services.agent_prompts import (
     STAGE_AI_TASKS as STAGE_TASKS,
 )
-from app.services.intake_processing import DocumentProcessingError, azure_review_completion
+from app.services.intake_processing import DocumentProcessingError, ModelDisclosureDenied, azure_review_completion
 from app.services.intake_view import public_processing_message, with_intake_views
 from app.services.triage import with_triage_view
 from app.services.workspace_store import run_engine
@@ -175,7 +175,74 @@ def stage_sources(state: dict, work: dict) -> list[dict]:
     return sources
 
 
-def generate_stage_review(state: dict, stage: str, entity_id: str, *, document_checklist: bool = False) -> dict:
+def local_intake_review(state: dict, work: dict) -> dict:
+    """Build the Intake checklist from workflow metadata without a model or source text."""
+    esr_id = work["esrId"]
+    case = state["esrsById"][esr_id]
+    docs = state["evidenceDocumentsById"]
+    available = sum(
+        key in docs and docs[key].get("esrId") == esr_id
+        for key in set(case.get("evidenceDocumentIds") or [])
+    )
+    view = with_intake_views(state)["intake"]["viewsByEsrId"][esr_id]
+    blocker = view["blocker"]
+    readiness = "Intake is ready for staff validation." if view["canValidate"] else (
+        f"Intake validation is blocked. {public_processing_message(blocker)}"
+    )
+    references = [{
+        "id": "S1", "label": "Intake readiness",
+        "excerpt": f"Documents on record: {available}\n{readiness}",
+    }]
+    return {
+        "overview": {"text": f"{available} linked source documents on record.", "source_ids": ["S1"]},
+        "review_points": [
+            {"text": readiness, "source_ids": ["S1"]},
+            {"text": "Check the document classifications and unresolved exceptions before handoff.",
+             "source_ids": ["S1"]},
+        ],
+        "mode": "deterministic-only", "sources": references, "revision": state["revision"],
+    }
+
+
+def local_stage_review(state: dict, work: dict) -> dict:
+    """Summarize authorized workflow metadata without sending report text to a model."""
+    stage = work["stage"]
+    if stage == "Intake":
+        return local_intake_review(state, work)
+
+    entity = work["entityId"]
+    status = work.get("status", "queued")
+    blocking_count = len(work.get("blockingReasons") or [])
+    checks = {
+        "Medical Triage": "Confirm that the selected examination plan matches the contention and linked evidence.",
+        "Scheduling": "Check appointment eligibility, outreach, and confirmation before booking.",
+        "Clinical Evaluation": "Review required form fields, encounter status, and diagnostic results before sign-off.",
+        "Internal QA": "Review current rule checks and unresolved findings before recording an independent decision.",
+        "VA Delivery & Review": "Confirm current package approvals and resolve outstanding reconciliation tasks.",
+    }
+    summary = f"Work item status: {status.replace('-', ' ')}. Blockers recorded: {blocking_count}."
+    detail = ""
+    if stage == "Internal QA":
+        record = state["qaReviewsById"].get(entity) or {}
+        detail = f" Rule checks recorded: {len(record.get('checks') or [])}."
+    elif stage == "Clinical Evaluation":
+        record = state["dbqsById"].get(entity) or {}
+        detail = f" Form validation issues: {len(record.get('validationErrors') or [])}."
+    elif stage == "VA Delivery & Review":
+        record = state["resultsPackagesById"].get(entity) or {}
+        detail = f" Package blockers: {len(record.get('blockingReasons') or [])}."
+    summary += detail
+    return {
+        "overview": {"text": summary, "source_ids": ["S1"]},
+        "review_points": [{"text": checks[stage], "source_ids": []}],
+        "sources": [{"id": "S1", "label": f"{stage} work item", "excerpt": summary}],
+        "mode": "deterministic-only",
+        "revision": state["revision"],
+    }
+
+
+def generate_stage_review(state: dict, stage: str, entity_id: str, *,
+                          document_checklist: bool = False, allow_local_fallback: bool = False) -> dict:
     sources = stage_sources(state, select_work(state, stage, entity_id))
     references = {source["id"]: source for source in sources}
     if document_checklist:
@@ -204,39 +271,22 @@ def generate_stage_review(state: dict, stage: str, entity_id: str, *, document_c
             review = request_review(prompt)
         except ValueError:
             review = request_review(prompt + STAGE_AI_RETRY_CONCISE_SUFFIX)
+    except ModelDisclosureDenied as exc:
+        from app.security.errors import SecurityRejection
+
+        raise SecurityRejection(
+            422, "ai_review_blocked", "AI review was blocked. Review the authorized evidence manually."
+        ) from exc
     except (DocumentProcessingError, HTTPException) as exc:
         if document_checklist and references:
-            src_keys = list(references.keys())
-            doc_sources = [k for k, v in references.items() if "· p." in v["label"] or "Record" in v["label"] or "Section" in v["label"]]
-            issue_sources = [k for k, v in references.items() if "exception" in v["label"].lower() or "Intake exception" in v["label"]]
-            record_source = [k for k, v in references.items() if "Intake record" in v["label"]]
-
-            c1 = doc_sources[:3] or src_keys[:2]
-            c2 = (issue_sources or doc_sources[-3:] or src_keys)[:3]
-            c3 = (record_source or src_keys)[:1]
-
-            review = StageReview(
-                overview=ReviewPoint(
-                    text=f"Intake document analyzer organized {len(doc_sources)} logical evidence sections across claimant medical files.",
-                    source_ids=c1,
-                ),
-                review_points=[
-                    ReviewPoint(
-                        text="Document quality checks identified potential issues requiring staff review before handoff.",
-                        source_ids=c2,
-                    ),
-                    ReviewPoint(
-                        text="Staff must review flagged exceptions and confirm document classifications before validating Intake.",
-                        source_ids=c3,
-                    ),
-                ],
-            )
-        else:
-            raise HTTPException(502, str(exc)) from exc
+            return local_intake_review(state, select_work(state, stage, entity_id))
+        if allow_local_fallback and references:
+            return local_stage_review(state, select_work(state, stage, entity_id))
+        raise PublicError(502, "AI review is unavailable. Continue with manual review.") from exc
     except ValueError as exc:
         detail = ("The AI review did not return three cited checklist points. Run the review again."
                   if document_checklist else "The AI review contained invalid or missing citations.")
         raise HTTPException(502, detail) from exc
     used = dict.fromkeys(key for point in [review.overview, *review.review_points] for key in point.source_ids)
-    return {**review.model_dump(), "sources": [references[key] for key in used],
+    return {**review.model_dump(), "mode": "model-advisory", "sources": [references[key] for key in used],
             "revision": state["revision"]}

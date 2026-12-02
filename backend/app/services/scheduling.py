@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -36,7 +37,6 @@ SCHEDULING_COMMANDS = frozenset({
     "recordAppointmentLogistics",
     "verifyVeteranLocation",
     "confirmAppointment",
-    "rescheduleAppointment",
     "cancelAppointment",
     "setSchedulingDistanceLimit",
     "returnClinicalToScheduling",
@@ -80,7 +80,7 @@ DEFAULT_RANKING_CONFIG = {
 }
 
 
-def _resolve_travel_limit(esr: dict, veteran: dict, requirement: dict | None = None) -> int | None:
+def _resolve_travel_limit(esr: dict, veteran: dict, requirement: dict | None = None, *, policy: dict | None = None) -> int | None:
     """Return explicit ESR/Veteran travel limit in miles if configured;
     otherwise return None unless an explicit policy threshold is configured."""
     raw = esr.get("travelLimitMiles") or veteran.get("travelLimitMiles")
@@ -89,7 +89,7 @@ def _resolve_travel_limit(esr: dict, veteran: dict, requirement: dict | None = N
             return int(raw)
         except (ValueError, TypeError):
             pass
-    return DEFAULT_RANKING_CONFIG.get("defaultTravelLimitMiles")
+    return (policy or {}).get("maxTravelDistanceMiles", DEFAULT_RANKING_CONFIG.get("defaultTravelLimitMiles"))
 
 
 def get_specialty_travel_threshold(specialty: str) -> int:
@@ -168,7 +168,7 @@ def _norm_list(items: Any) -> list[str]:
     return sorted({_norm_text(x) for x in (items or []) if _norm_text(x)})
 
 
-def seed_stage3_records(db: Session, facilities_data: list[dict], examiners_data: list[dict]) -> dict[str, int]:
+def seed_stage3_records(db: Session, facilities_data: list[dict], examiners_data: list[dict], *, commit: bool = True) -> dict[str, int]:
     """Normalize, deduplicate, and detect conflicting duplicate facility/examiner records."""
     fac_by_id: dict[str, dict[str, Any]] = {}
     fac_conflicts = 0
@@ -307,7 +307,8 @@ def seed_stage3_records(db: Session, facilities_data: list[dict], examiners_data
     db.bulk_save_objects(exm_rows)
     for idx in range(0, len(slot_rows), 5000):
         db.bulk_save_objects(slot_rows[idx : idx + 5000])
-    db.commit()
+    if commit:
+        db.commit()
     return {
         "facilities": len(fac_rows),
         "examiners": len(exm_rows),
@@ -317,7 +318,7 @@ def seed_stage3_records(db: Session, facilities_data: list[dict], examiners_data
     }
 
 
-def ensure_stage3_directory_seeded(db: Session) -> None:
+def ensure_stage3_directory_seeded(db: Session, *, commit: bool = True) -> None:
     """Seed or upgrade normalized Stage 3 tables cleanly."""
     first_fac = db.execute(select(Stage3Facility).limit(1)).scalar_one_or_none()
     if first_fac is not None and (first_fac.data_json or {}).get("seedVersion") == STAGE3_SEED_VERSION:
@@ -330,7 +331,7 @@ def ensure_stage3_directory_seeded(db: Session) -> None:
         facilities_data = json.load(f)
     with exm_path.open("r", encoding="utf-8") as f:
         examiners_data = json.load(f)
-    seed_stage3_records(db, facilities_data, examiners_data)
+    seed_stage3_records(db, facilities_data, examiners_data, commit=commit)
 
 
 def _haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -624,7 +625,7 @@ def find_scheduling_matches(
     esr = state["esrsById"].get(requirements[0]["esrId"], {})
     veteran = state.get("veteransById", {}).get(esr.get("veteranId"), {})
     modality = requirements[0].get("selectedModality") or "in-person"
-    travel_limit = _resolve_travel_limit(esr, veteran, requirements[0] if requirements else None)
+    travel_limit = _resolve_travel_limit(esr, veteran, requirements[0] if requirements else None, policy=state.get("schedulingPolicy"))
     due_day = str(esr.get("dueAt") or "")[:10]
     min_duration = DEFAULT_RANKING_CONFIG.get("provisionalDemonstrationMinDurationMinutes", 15)
 
@@ -635,7 +636,7 @@ def find_scheduling_matches(
     # Active appointments for double-booking & room capacity checks
     active_appts = [
         a for a in state.get("appointmentsById", {}).values()
-        if a.get("status") in {"held", "confirmed", "confirmed-locally"}
+        if a.get("status") in {"held", "confirmed", "confirmed-locally", "reschedule-requested", "completed"}
     ]
     vet_busy = [(a["startsAt"], a["endsAt"]) for a in active_appts if a.get("veteranId") == veteran.get("id")]
     exm_busy: dict[str, list[tuple[str, str]]] = {}
@@ -885,7 +886,7 @@ def find_coordinated_scheduling_matches(
         raise PublicError(404, "ESR not found.")
     veteran = state.get("veteransById", {}).get(esr.get("veteranId"), {})
     loc = resolve_veteran_location(veteran, esr)
-    travel_limit = _resolve_travel_limit(esr, veteran)
+    travel_limit = _resolve_travel_limit(esr, veteran, policy=state.get("schedulingPolicy"))
 
     all_reqs = [
         r for r in state.get("examinationRequirementsById", {}).values()
@@ -908,7 +909,7 @@ def find_coordinated_scheduling_matches(
 
     active_appts = [
         a for a in state.get("appointmentsById", {}).values()
-        if a.get("status") in {"held", "confirmed", "confirmed-locally"}
+        if a.get("status") in {"held", "confirmed", "confirmed-locally", "reschedule-requested", "completed"}
     ]
     vet_busy = [(a["startsAt"], a["endsAt"]) for a in active_appts if a.get("veteranId") == veteran.get("id")]
     exm_busy: dict[str, list[tuple[str, str]]] = {}
@@ -968,7 +969,7 @@ def find_coordinated_scheduling_matches(
                     if sl.modality != modality:
                         continue
                     exm = examiners_by_id.get(sl.examiner_id)
-                    if not exm or exm.status != "active":
+                    if not exm or exm.status != "active" or (exm.data_json or {}).get("duplicateConflict"):
                         continue
                     ok_base, _ = _check_examiner_base_eligibility(exm, [r], modality, fac.facility_id)
                     if not ok_base:
@@ -1228,7 +1229,7 @@ def with_scheduling_view(state: dict) -> dict:
                 "priority": esr.get("priority", "routine"),
                 "dueAt": esr.get("dueAt", ""),
                 "specialInstructions": esr.get("specialInstructions") or "",
-                "travelLimitMiles": _resolve_travel_limit(esr, vet),
+                "travelLimitMiles": _resolve_travel_limit(esr, vet, policy=state.get("schedulingPolicy")),
                 "requirements": [],
                 "appointments": [],
                 "approvedCount": 0,
@@ -1302,9 +1303,68 @@ def _ensure_requirements_unbooked(state: dict, requirement_ids: list, confirming
             raise PublicError(409, "This requirement already has an appointment. Review the existing booking before scheduling another.")
 
 
+def _interval(starts: str, ends: str) -> tuple[datetime, datetime]:
+    try:
+        start = datetime.fromisoformat(starts)
+        end = datetime.fromisoformat(ends)
+    except (ValueError, TypeError):
+        raise PublicError(422, "The appointment interval is invalid.") from None
+    if start.utcoffset() is None or end.utcoffset() is None or start >= end:
+        raise PublicError(422, "The appointment interval is invalid.")
+    return start.astimezone(UTC), end.astimezone(UTC)
+
+
+def _overlaps(left: tuple[datetime, datetime], right: tuple[datetime, datetime]) -> bool:
+    return left[0] < right[1] and right[0] < left[1]
+
+
+def _verify_booking_slot(db: Session, slot_id: str | None, examiner: str, facility: str,
+                         modality: str, interval: tuple[datetime, datetime], expected: str) -> Stage3TimeSlot:
+    slot = db.get(Stage3TimeSlot, slot_id) if slot_id else None
+    if (not slot or slot.examiner_id != examiner or slot.facility_id != facility
+            or slot.modality != modality or _interval(slot.starts_at, slot.ends_at) != interval
+            or slot.slot_status != expected):
+        raise PublicError(409, "That time slot is no longer available for this appointment.")
+    return slot
+
+
+def _change_slot(db: Session, slot: Stage3TimeSlot, previous: str, next_status: str) -> None:
+    changed = db.execute(
+        update(Stage3TimeSlot)
+        .where(Stage3TimeSlot.slot_id == slot.slot_id, Stage3TimeSlot.slot_status == previous)
+        .values(slot_status=next_status)
+    )
+    if changed.rowcount != 1:
+        raise PublicError(409, "That time slot is no longer available for this appointment.")
+
+
+def _check_booking_overlap(appointments: list, examiner_id: str, veteran_id: str,
+                           interval: tuple[datetime, datetime]) -> None:
+    for item in appointments:
+        if item.get("examinerId") != examiner_id and item.get("veteranId") != veteran_id:
+            continue
+        if _overlaps(interval, _interval(item.get("startsAt"), item.get("endsAt"))):
+            raise PublicError(409, "Appointment overlaps an existing booking.")
+
+
+def release_appointment_slot(db: Session, state: dict, appointment: dict) -> None:
+    slot_id = appointment.get("slotId")
+    if not slot_id:
+        return
+    if any(other.get("id") != appointment["id"] and other.get("slotId") == slot_id
+           and other.get("status") in {"held", "confirmed", "confirmed-locally", "reschedule-requested", "completed"}
+           for other in state.get("appointmentsById", {}).values()):
+        raise PublicError(409, "The appointment slot is already linked to another booking.")
+    interval = _interval(appointment["startsAt"], appointment["endsAt"])
+    prior = "held" if appointment.get("status") == "held" else "booked"
+    slot = _verify_booking_slot(db, slot_id, appointment["examinerId"], appointment["facilityId"],
+                                appointment["modality"], interval, prior)
+    _change_slot(db, slot, prior, "available")
+
+
 def apply_scheduling_command(db: Session, state: dict, action: str, args: list, actor: str) -> dict:
     """Execute Stage 3 commands with full revalidation & atomic DB slot locking."""
-    ensure_stage3_directory_seeded(db)
+    ensure_stage3_directory_seeded(db, commit=False)
     now = timestamp()
     value: dict[str, Any] = {}
 
@@ -1321,7 +1381,14 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
             raise PublicError(409, "Stage 2 requirement was superseded by revised evidence; re-triage required.")
 
         _ensure_requirements_unbooked(state, req_ids)
+        if any(r.get("status") != "approved" for r in reqs):
+            raise PublicError(409, "Only an approved examination requirement can be scheduled.")
+        if (not reqs[0].get("esrId") or len({r.get("esrId") for r in reqs}) != 1
+                or len({r.get("selectedModality") for r in reqs}) != 1):
+            raise PublicError(422, "Appointment requirements must belong to one case and examination modality.")
         esr = state["esrsById"][reqs[0]["esrId"]]
+        if esr.get("workflowClosedAt"):
+            raise PublicError(409, "This case is closed.")
         veteran = state.get("veteransById", {}).get(esr.get("veteranId"), {})
         exm = db.get(Stage3Examiner, examiner_id)
         if not exm or exm.status != "active" or (exm.data_json or {}).get("duplicateConflict"):
@@ -1330,6 +1397,8 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
         fac_id = str(slot_payload.get("facilityId") or exm.primary_facility_id or "")
         fac = db.get(Stage3Facility, fac_id) if fac_id else None
         modality = reqs[0].get("selectedModality") or "in-person"
+        if not fac:
+            raise PublicError(422, "Select an available examination facility.")
         if fac:
             ok_fac, fac_msg = _facility_eligible(fac, modality, reqs, veteran)
             if not ok_fac:
@@ -1355,26 +1424,17 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
         if not ok_cert:
             raise HTTPException(422, f"Examiner cannot be scheduled: {cert_msg}")
 
-        # Prevent Veteran or Examiner overlapping holds/confirmations
-        active_appts = [
-            a for a in state.get("appointmentsById", {}).values()
-            if a.get("status") in {"held", "confirmed", "confirmed-locally"}
-        ]
-        for a in active_appts:
-            if not (ends_at <= a["startsAt"] or starts_at >= a["endsAt"]):
-                if a.get("examinerId") == examiner_id or a.get("veteranId") == veteran.get("id"):
-                    raise PublicError(409, "Appointment overlaps an existing held or confirmed booking.")
-
-        # Atomic conditional DB slot reservation (prevents concurrent double booking)
-        slot_id = slot_payload.get("slotId")
-        if slot_id:
-            changed = db.execute(
-                update(Stage3TimeSlot)
-                .where(Stage3TimeSlot.slot_id == slot_id, Stage3TimeSlot.slot_status == "available")
-                .values(slot_status="held")
-            )
-            if changed.rowcount != 1:
-                raise PublicError(409, "That time slot is no longer available.")
+        interval = _interval(starts_at, ends_at)
+        active_appts = [a for a in state.get("appointmentsById", {}).values()
+                        if a.get("status") in {"held", "confirmed", "confirmed-locally",
+                                               "reschedule-requested", "completed"}]
+        _check_booking_overlap(active_appts, examiner_id, esr.get("veteranId"), interval)
+        if slot_payload.get("modality") not in (None, modality):
+            raise PublicError(422, "The selected slot does not match the approved modality.")
+        slot = _verify_booking_slot(db, slot_payload.get("slotId"), examiner_id, fac_id,
+                                    modality, interval, "available")
+        slot_id = slot.slot_id
+        _change_slot(db, slot, "available", "held")
 
         appt_id = f"appt-{uuid4().hex[:12]}"
         appt = {
@@ -1418,11 +1478,12 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
         now = timestamp()
         new_appts: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
         locked_slots: list[str] = []
-        package_intervals: list[tuple[str, str]] = []
+        package_intervals: list[tuple[datetime, datetime]] = []
+        package_esr = None
 
         active_appts = [
             a for a in state.get("appointmentsById", {}).values()
-            if a.get("status") in {"held", "confirmed", "confirmed-locally"}
+            if a.get("status") in {"held", "confirmed", "confirmed-locally", "reschedule-requested", "completed"}
         ]
 
         try:
@@ -1433,10 +1494,15 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
                 req = state.get("examinationRequirementsById", {}).get(req_id)
                 if not req:
                     raise HTTPException(404, f"Requirement '{req_id}' not found.")
-                if req.get("status") in {"superseded-by-evidence-revision", "cancelled"}:
-                    raise HTTPException(409, f"Requirement '{req_id}' is superseded or cancelled.")
+                if req.get("status") != "approved":
+                    raise PublicError(409, "Only an approved examination requirement can be scheduled.")
 
-                esr = state["esrsById"][req["esrId"]]
+                if package_esr is not None and package_esr != req["esrId"]:
+                    raise PublicError(422, "Coordinated appointments must belong to one case.")
+                package_esr = req["esrId"]
+                esr = state["esrsById"][package_esr]
+                if esr.get("workflowClosedAt"):
+                    raise PublicError(409, "This case is closed.")
                 veteran = state.get("veteransById", {}).get(esr.get("veteranId"), {})
                 exm = db.get(Stage3Examiner, examiner_id)
                 if not exm or exm.status != "active":
@@ -1445,6 +1511,8 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
                 fac_id = str(slot.get("facilityId") or exm.primary_facility_id or "")
                 fac = db.get(Stage3Facility, fac_id) if fac_id else None
                 modality = req.get("selectedModality") or "in-person"
+                if not fac:
+                    raise PublicError(422, "Select an available examination facility.")
                 if fac:
                     ok_fac, fac_msg = _facility_eligible(fac, modality, [req], veteran)
                     if not ok_fac:
@@ -1468,29 +1536,21 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
                 if not ok_lic:
                     raise HTTPException(422, f"Examiner license invalid: {lic_msg}.")
 
-                # Verify no overlap with existing active appointments
-                for a in active_appts:
-                    if not (ends_at <= a["startsAt"] or starts_at >= a["endsAt"]):
-                        if a.get("examinerId") == examiner_id or a.get("veteranId") == veteran.get("id"):
-                            raise HTTPException(409, f"Slot {starts_at} overlaps an existing held/confirmed appointment.")
-
-                # Verify no overlap between items within this package
-                for p_s, p_e in package_intervals:
-                    if not (ends_at <= p_s or starts_at >= p_e):
-                        raise HTTPException(409, f"Coordinated appointments have overlapping times ({starts_at} vs {p_s}).")
-                package_intervals.append((starts_at, ends_at))
-
-                # Atomic DB slot reservation
-                slot_id = slot.get("slotId")
-                if slot_id:
-                    changed = db.execute(
-                        update(Stage3TimeSlot)
-                        .where(Stage3TimeSlot.slot_id == slot_id, Stage3TimeSlot.slot_status == "available")
-                        .values(slot_status="held")
-                    )
-                    if changed.rowcount != 1:
-                        raise HTTPException(409, f"Time slot for '{req.get('examinationType')}' is no longer available.")
-                    locked_slots.append(slot_id)
+                ok_cert, cert_msg = _certifications_valid_on_date(exm, starts_at)
+                if not ok_cert:
+                    raise PublicError(422, f"Examiner cannot be scheduled: {cert_msg}")
+                interval = _interval(starts_at, ends_at)
+                _check_booking_overlap(active_appts, examiner_id, esr.get("veteranId"), interval)
+                if any(_overlaps(interval, other) for other in package_intervals):
+                    raise PublicError(409, "Coordinated appointments have overlapping times.")
+                package_intervals.append(interval)
+                if slot.get("modality") not in (None, modality):
+                    raise PublicError(422, "The selected slot does not match the approved modality.")
+                stored = _verify_booking_slot(db, slot.get("slotId"), examiner_id, fac_id,
+                                              modality, interval, "available")
+                slot_id = stored.slot_id
+                _change_slot(db, stored, "available", "held")
+                locked_slots.append(slot_id)
 
                 appt_id = f"appt-{uuid4().hex[:12]}"
                 appt = {
@@ -1626,7 +1686,7 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
                     "Verify Veteran location (ZIP code or coordinates) before confirming an in-person travel appointment.",
                 )
             dist, _ = _facility_distance(loc, fac)
-            travel_limit = _resolve_travel_limit(esr, veteran, reqs[0] if reqs else None)
+            travel_limit = _resolve_travel_limit(esr, veteran, reqs[0] if reqs else None, policy=state.get("schedulingPolicy"))
             logistics = appt.get("localLogistics") or {}
             if travel_limit is not None and dist is not None and dist > travel_limit and logistics.get("consentStatus") != "approved":
                 raise HTTPException(
@@ -1644,14 +1704,17 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
         if not ok_lic:
             raise HTTPException(422, f"Cannot confirm appointment: {lic_msg}.")
 
+        if any(r["esrId"] != esr_id or (r.get("selectedModality") or "in-person") != appt.get("modality") for r in reqs):
+            raise PublicError(409, "The held appointment no longer matches its approved requirements.")
+        ok_base, base_msg = _check_examiner_base_eligibility(exm, reqs, appt["modality"], appt["facilityId"])
+        ok_cert, cert_msg = _certifications_valid_on_date(exm, appt["startsAt"])
+        if not ok_base or not ok_cert:
+            raise PublicError(422, f"Cannot confirm appointment: {base_msg if not ok_base else cert_msg}")
         if appt.get("slotId"):
-            changed = db.execute(
-                update(Stage3TimeSlot)
-                .where(Stage3TimeSlot.slot_id == appt["slotId"], Stage3TimeSlot.slot_status == "held")
-                .values(slot_status="booked")
-            )
-            if changed.rowcount != 1:
-                raise PublicError(409, "Held slot could not be locked atomically for confirmation.")
+            interval = _interval(appt["startsAt"], appt["endsAt"])
+            slot = _verify_booking_slot(db, appt["slotId"], appt["examinerId"], appt["facilityId"],
+                                        appt["modality"], interval, "held")
+            _change_slot(db, slot, "held", "booked")
 
         appt_history = list(appt.get("history") or [])
         appt_history.append({"status": "confirmed-locally", "at": now, "actorId": actor, "note": "Appointment confirmed."})
@@ -1699,15 +1762,20 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
         reason = str(args[1] if len(args) > 1 else "").strip()
         if not reason:
             raise PublicError(422, "Provide a cancellation or reschedule reason.")
-        if appt.get("slotId"):
-            db.execute(
-                update(Stage3TimeSlot)
-                .where(Stage3TimeSlot.slot_id == appt["slotId"])
-                .values(slot_status="available")
-            )
+        if appt.get("status") not in {"held", "confirmed", "confirmed-locally", "reschedule-requested"}:
+            raise PublicError(409, "Only an active booking can be cancelled.")
+        related = [exam for exam in state.get("examinationsById", {}).values()
+                   if appt_id in (exam.get("appointmentIds") or []) or exam.get("appointmentId") == appt_id]
+        if any(report.get("signedVersionId") for exam in related
+               for key in (exam.get("requiredDbqIds") or [])
+               if (report := state.get("dbqsById", {}).get(key))):
+            raise PublicError(409, "A signed report requires the documented QA correction or rework process.")
+        release_appointment_slot(db, state, appt)
         touch(appt, now, status="cancelled", cancelledAt=now, cancelledBy=actor, cancellationReason=reason)
         for rid in appt.get("requirementIds", []):
             if req := state["examinationRequirementsById"].get(rid):
+                if req.get("esrId") != appt["esrId"]:
+                    raise PublicError(409, "The appointment requirement no longer matches the case.")
                 if req.get("status") != "superseded-by-evidence-revision":
                     touch(req, now, status="approved", appointmentId=None)
             if w := state.get("workItemsById", {}).get(f"work-scheduling-{rid}"):
@@ -1743,10 +1811,11 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
         ))
 
     elif action == "setSchedulingDistanceLimit":
-        esr_id = str(args[0] if args else "")
-        miles = int(args[1] if len(args) > 1 else 50)
-        if esr := state.get("esrsById", {}).get(esr_id):
-            touch(esr, now, travelLimitMiles=miles)
+        miles = args[0]
+        if type(miles) is not int or not 1 <= miles <= 500:
+            raise PublicError(422, "Enter a travel limit between 1 and 500 miles.")
+        state["schedulingPolicy"] = {"maxTravelDistanceMiles": miles}
+        esr_id = ""
         event = "scheduling-distance-updated"
 
     elif action == "returnClinicalToScheduling":
@@ -1761,16 +1830,17 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
         if not exam:
             raise PublicError(404, "Clinical examination record not found.")
 
+        if any(item.get("examinationId") == exam["id"] and item.get("signedVersionId")
+               for item in state.get("dbqsById", {}).values()):
+            raise PublicError(409, "A signed report requires the documented QA correction or rework process.")
+
         esr_id = exam["esrId"]
         appt_id = exam.get("appointmentId") or next(iter(exam.get("appointmentIds") or []), "")
         appt = state.get("appointmentsById", {}).get(appt_id) if appt_id else None
         if appt:
-            if appt.get("slotId"):
-                db.execute(
-                    update(Stage3TimeSlot)
-                    .where(Stage3TimeSlot.slot_id == appt["slotId"])
-                    .values(slot_status="available")
-                )
+            if appt.get("status") not in {"held", "confirmed", "confirmed-locally", "completed", "reschedule-requested"}:
+                raise PublicError(409, "The examination has already returned to scheduling.")
+            release_appointment_slot(db, state, appt)
             touch(appt, now, status="cancelled", cancelledAt=now, cancellationReason=reason)
             for rid in appt.get("requirementIds", []):
                 if req := state["examinationRequirementsById"].get(rid):
@@ -1788,7 +1858,7 @@ def apply_scheduling_command(db: Session, state: dict, action: str, args: list, 
                     touch(w, now, status="queued")
 
         touch(exam, now, status="returned-to-scheduling", returnedReason=reason)
-        related_entities = {exam["id"], *( [dbq["id"]] if dbq else [] )}
+        related_entities = {exam["id"], *(exam.get("requiredDbqIds") or [])}
         for w in state.get("workItemsById", {}).values():
             if w.get("stage") == "Clinical Evaluation" and w.get("entityId") in related_entities and w.get("status") != "cancelled":
                 touch(w, now, status="cancelled", blockingReasons=[reason])

@@ -346,6 +346,7 @@ export interface DBQ extends VersionedEntity {
   localReviewState: 'not-ready' | 'ready-for-review' | 'review-recorded';
   reviewerId?: EntityId;
   reviewedAt?: string;
+  reworkSourceVersionId?: EntityId;
   signedVersionId?: EntityId;
   localAttestation?: { versionId: EntityId; staffActorId: EntityId; examinerId: EntityId; examinerName: string; credentials: string[]; specialty: string[]; at: string };
   uploadedDbqDocument?: UploadedDbqDocument;
@@ -449,10 +450,12 @@ export interface EvidenceDocument extends VersionedEntity {
       }[];
     }[];
   };
+  classificationSource?: 'primary_llm' | 'secondary_llm' | 'deterministic_fallback' | 'staff_verified';
   processing?: {
     provider: 'local' | 'ai';
     status: 'queued' | 'indexed' | 'needs-review';
     aiUnavailable?: boolean;
+    classificationSource?: 'primary_llm' | 'secondary_llm' | 'deterministic_fallback' | 'staff_verified';
     finishedAt?: string;
     summary?: string;
     error?: string;
@@ -783,6 +786,7 @@ export interface DeliveryEvent extends VersionedEntity {
 
 export type AIReviewPoint = { text: string; source_ids: string[] };
 export type AIStageReview = {
+  mode?: "model-advisory" | "deterministic-only";
   overview: AIReviewPoint;
   review_points: AIReviewPoint[];
   sources: { id: string; label: string; excerpt: string }[];
@@ -887,6 +891,7 @@ export interface LogicalDocument {
   wrongPatient: boolean;
   actionRequired: boolean;
   issues: string[];
+  classificationSource?: 'primary_llm' | 'secondary_llm' | 'deterministic_fallback' | 'staff_verified';
   extractedData?: {
     labPanels?: {
       panelName: string;
@@ -1053,12 +1058,15 @@ export interface TriageEvidenceGap {
   recommendedAction: string;
 }
 
+export type DossierSource = 'primary_llm' | 'secondary_llm' | 'deterministic_fallback' | 'staff_verified';
+
 export interface TriageContentionDossier {
   contentionId: EntityId;
   title: string;
   aiSummary: string;
   citations: string[];
   summaryProvider: string;
+  dossierSource?: DossierSource;
   searchTermsUsed: string[];
   usedFallback: boolean;
   matchedEvidence: TriageMatchedEvidence[];
@@ -1125,6 +1133,7 @@ export interface TriageCaseContention {
   contentionId: EntityId;
   title: string;
   status: ContentionStatus;
+  dossierSource?: DossierSource;
   requestedDbqs: string[];
   aceAuthorized: boolean;
   aceAuthorizationReference?: string;
