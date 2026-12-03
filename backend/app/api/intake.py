@@ -341,6 +341,19 @@ def extract_metadata_from_extracted_files(extracted: list[tuple[str, bytes]]) ->
                 all_text_blocks.append((fn, pdf_text))
                 if "instruction" in lower_fn or "va special examination instructions" in pdf_text.lower():
                     instructions_found = pdf_text
+        elif lower_fn.endswith((".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp")):
+            ext = "." + lower_fn.rsplit(".", 1)[-1]
+            preview = inspect_binary(
+                ext, ct, action="extract" if len(all_text_blocks) < 6 else "inspect",
+                display_name=fn,
+            )
+            total_pages += preview["pageCount"]
+            pages_map = preview.get("pages") or {}
+            img_text = "\n".join(str(v) for v in pages_map.values() if v).strip()
+            if img_text:
+                all_text_blocks.append((fn, img_text))
+                if "instruction" in lower_fn or "va special examination instructions" in img_text.lower():
+                    instructions_found = img_text
         elif lower_fn.endswith(".txt"):
             try:
                 txt = ct.decode("utf-8", errors="ignore")

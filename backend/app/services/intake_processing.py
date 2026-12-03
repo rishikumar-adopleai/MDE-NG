@@ -275,9 +275,10 @@ def extract_pages(filename: str, content: bytes) -> dict[int, str]:
     return pages
 
 
-def extract_pages_with_ocr(
+def extract_pages_with_metadata(
     filename: str, content: bytes, *, fixture_ocr: bool = False,
-) -> tuple[dict[int, str], bool, int]:
+) -> dict[str, Any]:
+    """Extract text per page for PDF, image, text, or XML, returning pages and OCR/method metadata."""
     lower_fn = filename.lower()
     if lower_fn.endswith(".txt"):
         try:
@@ -286,21 +287,53 @@ def extract_pages_with_ocr(
             raise DocumentProcessingError("The text file must be encoded as UTF-8.") from exc
         if len(chunks) > MAX_PAGES:
             raise DocumentProcessingError(f"The document exceeds the {MAX_PAGES}-page limit.")
-        return {n: clean(page) for n, page in enumerate(chunks, 1)}, False, 100
+        pages = {n: clean(page) for n, page in enumerate(chunks, 1)}
+        return {
+            "pages": pages,
+            "ocr_applied": False,
+            "ocr_confidence": 100,
+            "extraction_method": "native",
+            "page_methods": {n: "native" for n in pages},
+        }
 
     elif lower_fn.endswith(".xml"):
         chunks = extract_xml_text(content)
-        return {n: clean(page) for n, page in enumerate(chunks, 1)}, False, 100
+        pages = {n: clean(page) for n, page in enumerate(chunks, 1)}
+        return {
+            "pages": pages,
+            "ocr_applied": False,
+            "ocr_confidence": 100,
+            "extraction_method": "native",
+            "page_methods": {n: "native" for n in pages},
+        }
 
-    extension = "." + lower_fn.rsplit(".", 1)[-1]
-    if extension not in {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".tif"}:
+    extension = "." + lower_fn.rsplit(".", 1)[-1] if "." in lower_fn else ""
+    if extension not in {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".tif", ".webp"}:
         raise DocumentProcessingError("The document format is unsupported.")
     try:
         action = "extract-fixture" if fixture_ocr else "extract"
         result = inspect_binary(extension, content, action=action)
     except SecurityRejection as exc:
         raise DocumentProcessingError(exc.detail) from exc
-    return {int(page): text for page, text in result["pages"].items()}, result["ocr"], result["confidence"]
+    pages = {int(page): text for page, text in result["pages"].items()}
+    raw_methods = result.get("pageMethods") or {}
+    page_methods = {int(k): str(v) for k, v in raw_methods.items()}
+    default_method = "ocr" if result.get("ocr") else "native"
+    extraction_method = str(result.get("extractionMethod") or default_method)
+    return {
+        "pages": pages,
+        "ocr_applied": bool(result.get("ocr")),
+        "ocr_confidence": int(result.get("confidence", 100)),
+        "extraction_method": extraction_method,
+        "page_methods": page_methods,
+    }
+
+
+def extract_pages_with_ocr(
+    filename: str, content: bytes, *, fixture_ocr: bool = False,
+) -> tuple[dict[int, str], bool, int]:
+    meta = extract_pages_with_metadata(filename, content, fixture_ocr=fixture_ocr)
+    return meta["pages"], meta["ocr_applied"], meta["ocr_confidence"]
 
 
 def clean(text: str) -> str:
@@ -1342,6 +1375,8 @@ class IntakeWorkflowState(TypedDict, total=False):
     pages: dict[int, str]
     ocr_applied: bool
     ocr_confidence: int
+    extraction_method: str
+    page_methods: dict[int, str]
     sections: list[dict]
     category: str
     summary: str
@@ -1382,14 +1417,17 @@ def node_identify_and_hash(state: IntakeWorkflowState) -> dict:
 def node_extract_and_ocr(state: IntakeWorkflowState) -> dict:
     filename = state["filename"]
     content = state["content"]
-    pages, ocr_applied, ocr_confidence = extract_pages_with_ocr(
+    meta = extract_pages_with_metadata(
         filename, content, fixture_ocr=bool(state.get("fixture_ocr")),
     )
+    pages = meta["pages"]
     unreadable = len(pages) - sum(bool(text) for text in pages.values())
     return {
         "pages": pages,
-        "ocr_applied": ocr_applied,
-        "ocr_confidence": ocr_confidence,
+        "ocr_applied": meta["ocr_applied"],
+        "ocr_confidence": meta["ocr_confidence"],
+        "extraction_method": meta["extraction_method"],
+        "page_methods": meta["page_methods"],
         "unreadable_pages": unreadable,
         "readable_pages": len(pages) - unreadable,
     }
@@ -1646,7 +1684,8 @@ def node_validate_quality(state: IntakeWorkflowState) -> dict:
             total_unreadable += len(sec_pages)
         readability = 0 if is_unreadable else 100
         ocr_applied = "scanned" in sec["title"].lower() or "ocr" in sec_text.lower() or (len(sections) == 1 and state.get("ocr_applied", False))
-        ocr_conf = 95 if ocr_applied and readability > 0 else 0 if readability == 0 else 100
+        state_conf = int(state.get("ocr_confidence", 95))
+        ocr_conf = (state_conf if state.get("ocr_applied") and state_conf > 0 else 95) if (ocr_applied and readability > 0) else 0 if readability == 0 else 100
 
         # Action Required & Issues
         issues = []
@@ -1696,8 +1735,9 @@ def node_validate_quality(state: IntakeWorkflowState) -> dict:
         "readablePages": readable_pages,
         "totalExpectedPages": len(pages),
         "claimantMatch": overall_claimant_match,
-        "ocrApplied": any(s.get("ocrApplied") for s in sections),
-        "ocrConfidence": min((s.get("ocrConfidence", 100) for s in sections), default=100),
+        "ocrApplied": any(s.get("ocrApplied") for s in sections) or bool(state.get("ocr_applied")),
+        "ocrConfidence": min((s.get("ocrConfidence", 100) for s in sections), default=int(state.get("ocr_confidence", 100))),
+        "extractionMethod": state.get("extraction_method", "native"),
         "reasonCodes": reason_codes,
     }
 
@@ -1751,12 +1791,21 @@ def process_document(
     final_state = invoke_private(intake_workflow_graph, initial_state, graph_state=IntakeWorkflowState)
 
     pages = final_state.get("pages", {})
-    all_pages = [{"page": p, "text": txt[:6000]} for p, txt in sorted(pages.items()) if txt]
+    extraction_method = final_state.get("extraction_method", "native")
+    page_methods = final_state.get("page_methods") or {}
+    all_pages = [
+        {"page": p, "text": txt[:6000], "extractionMethod": page_methods.get(p, extraction_method)}
+        for p, txt in sorted(pages.items()) if txt
+    ]
+    excerpts = [
+        {**ex, "extractionMethod": page_methods.get(ex.get("page"), extraction_method)}
+        for ex in (final_state.get("excerpts") or [])
+    ]
     ret = {
         "pageCount": len(pages),
         "unreadablePages": final_state.get("unreadable_pages", 0),
         "readablePages": final_state.get("readable_pages", 0),
-        "excerpts": final_state.get("excerpts", []),
+        "excerpts": excerpts,
         "allPages": all_pages,
         "category": final_state.get("category", "other"),
         "summary": final_state.get("summary", ""),
@@ -1769,6 +1818,9 @@ def process_document(
         "reasonCodes": final_state.get("reason_codes", []),
         "lowConfidenceFallback": bool(final_state.get("low_confidence_fallback")),
         "classificationSource": final_state.get("classification_source", "deterministic_fallback"),
+        "extractionMethod": extraction_method,
+        "ocrApplied": bool(final_state.get("ocr_applied")),
+        "ocrConfidence": int(final_state.get("ocr_confidence", 100)),
     }
     if final_state.get("ai_unavailable"):
         ret["aiUnavailable"] = True

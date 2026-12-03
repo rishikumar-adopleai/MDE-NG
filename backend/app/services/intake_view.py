@@ -65,7 +65,7 @@ def public_document(document: dict) -> dict:
     if not processing:
         return document
     facts = {key: processing[key] for key in (
-        "status", "finishedAt", "summary", "retryable", "aiUnavailable", "sources", "allPages", "reasonCodes", "lowConfidenceFallback", "classificationSource",
+        "status", "finishedAt", "summary", "retryable", "aiUnavailable", "sources", "allPages", "reasonCodes", "lowConfidenceFallback", "classificationSource", "extractionMethod", "ocrApplied", "ocrConfidence",
     ) if key in processing}
     facts["provider"] = "ai" if processing.get("provider") not in (None, "", "local", "none") else "local"
     if "error" in processing:

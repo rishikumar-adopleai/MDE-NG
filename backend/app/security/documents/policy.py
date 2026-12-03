@@ -31,6 +31,7 @@ MEDIA_TYPES = {
     ".bmp": {"image/bmp", "image/x-ms-bmp"},
     ".tif": {"image/tiff"},
     ".tiff": {"image/tiff"},
+    ".webp": {"image/webp"},
     ".zip": {"application/zip", "application/x-zip-compressed"},
 }
 DOCUMENT_EXTENSIONS = frozenset(MEDIA_TYPES) - {".zip"}
@@ -151,6 +152,9 @@ def validate_document(
             ord(ch) < 32 and ch not in "\r\n\t\f" for ch in decoded
         ) or decoded.lstrip().startswith(("<", "#!")) or content.startswith(b"%PDF-"):
             reject("document_signature", "The file is not supported plain text.")
+    elif extension == ".webp":
+        if not (content.startswith(b"RIFF") and len(content) >= 12 and content[8:12] == b"WEBP"):
+            reject("document_signature", "The file data does not match its format.")
     else:
         magic = {
             ".pdf": (b"%PDF-",), ".zip": (b"PK\x03\x04",),
@@ -166,21 +170,24 @@ def validate_document(
 
 
 def _check_tiff_frames(content: bytes) -> None:
-    # Some decoders expose only the first TIFF image, so check the directory chain first.
+    # Validate TIFF IFD chain without hanging on cyclic offsets; allow up to MAX_PAGES frames.
     order = "little" if content.startswith(b"II") else "big"
     offset = int.from_bytes(content[4:8], order)
-    if offset < 8 or offset + 2 > len(content):
-        reject("document_binary_unsafe", "The TIFF image directory is invalid.")
-    count = int.from_bytes(content[offset:offset + 2], order)
-    first = offset + 2
-    end = first + 12 * count
-    if not count or end + 4 > len(content):
-        reject("document_binary_unsafe", "The TIFF image directory is invalid.")
-    if int.from_bytes(content[end:end + 4], order) or any(
-        int.from_bytes(content[entry:entry + 2], order) == 330
-        for entry in range(first, end, 12)
-    ):
-        reject("document_image_frames", "Only single-frame TIFF images are accepted.")
+    seen_offsets: set[int] = set()
+    frames = 0
+    while offset:
+        if offset in seen_offsets or offset < 8 or offset + 2 > len(content):
+            reject("document_binary_unsafe", "The TIFF image directory is invalid.")
+        seen_offsets.add(offset)
+        count = int.from_bytes(content[offset:offset + 2], order)
+        first = offset + 2
+        end = first + 12 * count
+        if not count or end + 4 > len(content):
+            reject("document_binary_unsafe", "The TIFF image directory is invalid.")
+        frames += 1
+        if frames > MAX_PAGES:
+            reject("document_image_frames", f"TIFF images may contain at most {MAX_PAGES} frames.")
+        offset = int.from_bytes(content[end:end + 4], order)
 
 
 def archive_documents(content: bytes) -> list[tuple[str, bytes]]:

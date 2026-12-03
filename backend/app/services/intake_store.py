@@ -286,7 +286,11 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
                 "status": "needs-review" if needs_review or classification_review else "indexed",
                 "finishedAt": now,
             }
-            for key in ("summary", "error", "retryable", "aiUnavailable", "reasonCodes", "lowConfidenceFallback", "classificationSource"):
+            for key in (
+                "summary", "error", "retryable", "aiUnavailable", "reasonCodes",
+                "lowConfidenceFallback", "classificationSource",
+                "extractionMethod", "ocrApplied", "ocrConfidence",
+            ):
                 if key in result:
                     facts[key] = result[key]
             classification_source = result.get("classificationSource") or ("deterministic_fallback" if result.get("provider") in (None, "", "local", "none") else "primary_llm")
