@@ -89,7 +89,12 @@ def test_scanned_pdf_and_mixed_hybrid_pdf_ocr_fallback():
     p2.insert_image(pymupdf.Rect(36, 36, 576, 360), stream=img_bytes)
     mixed_pdf = mixed_doc.tobytes()
 
+    from time import monotonic
+
+    started = monotonic()
     res_hybrid = process_document("mixed_efolder.pdf", mixed_pdf, local_only=True)
+    assert monotonic() - started < 30  # Below the isolated extraction wall-clock cap.
+    assert [s["extractionMethod"] for s in res_hybrid["sections"]] in (["hybrid"], ["native", "ocr"])
     assert res_hybrid["pageCount"] == 2
     assert res_hybrid["extractionMethod"] == "hybrid"
     assert res_hybrid["ocrApplied"] is True

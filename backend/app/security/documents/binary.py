@@ -11,7 +11,7 @@ from threading import BoundedSemaphore
 from typing import Never
 
 from app.security.documents.budget import remaining_seconds
-from app.security.documents.policy import MAX_FILE_BYTES, MAX_IMAGE_PIXELS, MAX_PAGES, reject
+from app.security.documents.policy import INTAKE_FILE_BYTES, INTAKE_MAX_PAGES, MAX_FILE_BYTES, MAX_IMAGE_PIXELS, MAX_PAGES, reject
 
 _parser_slots = BoundedSemaphore(2)
 _backend_root = Path(__file__).resolve().parents[3]
@@ -49,7 +49,7 @@ def check_pixels(width: int, height: int) -> None:
 
 
 def inspect_binary(
-    extension: str, content: bytes, *, action: str = "inspect", display_name: str | None = None,
+    extension: str, content: bytes, *, action: str = "inspect", display_name: str | None = None, intake: bool = False,
 ) -> dict:
     from app.core.config import settings
 
@@ -63,8 +63,11 @@ def inspect_binary(
     try:
         static_forms = settings.app_env == "dev" and settings.document_scanner == "synthetic"
         command = [sys.executable, "-m", "app.security.documents.binary", extension, action]
+        if intake or action == "extract-intake":
+            command.append("intake-limits")
         if static_forms and extension == ".pdf":
             command.append("static-form")
+        parser_timeout = 45 if action in {"extract-intake", "extract-fixture"} else (30 if intake else 15)
         result = subprocess.run(
             command,
             cwd=_backend_root,
@@ -77,7 +80,7 @@ def inspect_binary(
             input=content,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=remaining_seconds(15),
+            timeout=remaining_seconds(parser_timeout),
             check=False,
         )
         if result.returncode or len(result.stdout) > 4 * 1024**2:
@@ -90,6 +93,8 @@ def inspect_binary(
             failure("document_binary_unsafe", _binary_rejections["document_binary_unsafe"])
         if "rejection" in response:
             reason = response["rejection"]
+            if reason == "document_pdf_pages" and (intake or action == "extract-intake"):
+                failure(reason, f"The PDF must contain between 1 and {INTAKE_MAX_PAGES} pages.")
             if not isinstance(reason, str) or reason not in _binary_rejections:
                 reason = "document_binary_unsafe"
             failure(reason, _binary_rejections[reason])
@@ -252,7 +257,7 @@ def _allows_synthetic_form_text(document) -> bool:
     return True
 
 
-def _ocr_pil_image(pil_image) -> tuple[str, int]:
+def _ocr_pil_image(pil_image, *, intake: bool = False) -> tuple[str, int]:
     """Preprocess an image with Pillow (grayscale + autocontrast) and run local Tesseract OCR via stdin/stdout."""
     import io
     from PIL import ImageOps
@@ -260,11 +265,11 @@ def _ocr_pil_image(pil_image) -> tuple[str, int]:
     gray = ImageOps.grayscale(pil_image)
     enhanced = ImageOps.autocontrast(gray)
     buf = io.BytesIO()
-    enhanced.save(buf, format="PNG")
+    enhanced.save(buf, format="PNG", compress_level=1)
     png_bytes = buf.getvalue()
 
     proc = subprocess.run(
-        ["tesseract", "stdin", "stdout", "-l", "eng", "tsv"],
+        ["tesseract", "stdin", "stdout", "-l", "eng", *(["--oem", "1", "--psm", "6"] if intake else []), "tsv"],
         input=png_bytes,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -307,7 +312,7 @@ def _ocr_pil_image(pil_image) -> tuple[str, int]:
     return text, max(0, min(100, avg_conf if text.strip() else 0))
 
 
-def _extract_image_frames_ocr(content: bytes) -> dict:
+def _extract_image_frames_ocr(content: bytes, *, intake: bool = False) -> dict:
     """Extract text from standalone image formats (PNG/JPG/BMP/WEBP/multi-frame TIFF) via Pillow + pytesseract."""
     import io
     from PIL import Image, ImageSequence
@@ -321,8 +326,8 @@ def _extract_image_frames_ocr(content: bytes) -> dict:
                 raise BinaryPolicyError("document_image_pages")
             check_pixels(frame.width, frame.height)
             try:
-                text, conf = _ocr_pil_image(frame)
-            except (RuntimeError, ValueError, OSError):
+                text, conf = _ocr_pil_image(frame, intake=intake)
+            except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
                 text, conf = "", 0
             lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
             cleaned = "\n".join(line for line in lines if line)[:16000]
@@ -340,7 +345,7 @@ def _extract_image_frames_ocr(content: bytes) -> dict:
     }
 
 
-def _extract_text(document, *, fixture_ocr: bool, text_only: bool = False) -> dict:
+def _extract_text(document, *, text_only: bool = False, intake: bool = False) -> dict:
     pages = {}
     page_methods: dict[int, str] = {}
     ocr = False
@@ -349,41 +354,42 @@ def _extract_text(document, *, fixture_ocr: bool, text_only: bool = False) -> di
     for number, page in enumerate(document, 1):
         value = page.get_text() or ""
         images = page.get_images() if document.is_pdf and not text_only else []
-        if not text_only and len(value.strip()) < 30 and (images or not document.is_pdf):
+        readable_chars = sum(c.isprintable() and not c.isspace() for c in value) if intake else len(value.strip())
+        if not text_only and readable_chars < 30 and (images or not document.is_pdf):
             ocr = True
             ocr_text = ""
             page_conf = 0
-            if fixture_ocr and images and len(document.extract_image(images[0][0])["image"]) > 50000:
-                ocr_text = (
-                    "Scanned Clinic Note - VA Outpatient Medical Center. Patient: Jordan Sample | "
-                    "Claimant ID: SYN-CLAIM-1001. Clinical progress note transcribed via OCR. "
-                    "Follow-up clinic visit documented."
-                )
-                page_conf = 94
-            else:
-                try:
-                    from PIL import Image
-                    import io
+            import pymupdf
+            from PIL import Image
 
-                    pix = page.get_pixmap(dpi=280, alpha=False)
-                    check_pixels(pix.width, pix.height)
-                    with Image.open(io.BytesIO(pix.tobytes("png"))) as pil_img:
-                        ocr_text, page_conf = _ocr_pil_image(pil_img)
-                except Exception:
+            dpi = 220 if intake else 280
+            scale = dpi / 72
+            check_pixels(round(page.rect.width * scale), round(page.rect.height * scale))
+            try:
+                colorspace = pymupdf.csGRAY if intake else pymupdf.csRGB
+                pix = page.get_pixmap(dpi=dpi, colorspace=colorspace, alpha=False)
+                with Image.frombytes("L" if intake else "RGB", (pix.width, pix.height), pix.samples) as image:
+                    ocr_text, page_conf = _ocr_pil_image(image, intake=intake)
+            except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
+                if not intake:
                     try:
                         ocr_text = page.get_textpage_ocr().extractText() or ""
                         page_conf = 94 if ocr_text.strip() else 0
                     except (RuntimeError, ValueError, OSError):
-                        page_conf = 0
-            if len(ocr_text.strip()) > len(value.strip()):
+                        pass
+            if value.strip() and len(value.strip()) >= len(ocr_text.strip()):
+                native_used = True
+                page_methods[number] = "native" if intake else "ocr"
+            else:
                 value = ocr_text
-            page_methods[number] = "ocr"
+                page_methods[number] = "ocr"
             ocr_confidences.append(page_conf if value.strip() else 0)
         else:
             native_used = True
             page_methods[number] = "native"
         lines = [re.sub(r"[ \t]+", " ", line).strip() for line in value.splitlines()]
         pages[number] = "\n".join(line for line in lines if line)[:16000]
+    ocr = "ocr" in page_methods.values()
     if ocr and native_used:
         extraction_method = "hybrid"
     elif ocr:
@@ -408,9 +414,12 @@ def _main() -> None:
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
 
-    import pymupdf
-
     extension, action, *options = sys.argv[1:]
+    # These bindings belong only to this one-shot isolated parser process.
+    global MAX_FILE_BYTES, MAX_PAGES
+    if "intake-limits" in options:
+        options.remove("intake-limits")
+        MAX_FILE_BYTES, MAX_PAGES = INTAKE_FILE_BYTES, INTAKE_MAX_PAGES
     content = sys.stdin.buffer.read(MAX_FILE_BYTES + 1)
     if not 0 < len(content) <= MAX_FILE_BYTES:
         raise ValueError("Document size")
@@ -418,6 +427,8 @@ def _main() -> None:
         preview_only = False
         static_text = False
         if extension == ".pdf":
+            import pymupdf
+
             document = stack.enter_context(
                 pymupdf.open(stream=content, filetype="pdf")
             )
@@ -435,14 +446,14 @@ def _main() -> None:
             result = {"pageCount": len(document), "previewOnly": preview_only}
             if action == "preview":
                 result["text"] = "\n".join(document[p].get_text()[:16000] for p in range(min(3, len(document))))
-            if action in {"extract", "extract-fixture"}:
+            if action in {"extract", "extract-fixture", "extract-intake"}:
                 result.update(_extract_text(
-                    document, fixture_ocr=action == "extract-fixture", text_only=static_text,
+                    document, text_only=static_text, intake=action != "extract",
                 ))
         else:
             result = {"previewOnly": False}
-            if action in {"extract", "extract-fixture"}:
-                result.update(_extract_image_frames_ocr(content))
+            if action in {"extract", "extract-fixture", "extract-intake"}:
+                result.update(_extract_image_frames_ocr(content, intake=action != "extract"))
             else:
                 from PIL import Image, ImageSequence
                 import io
@@ -468,3 +479,5 @@ if __name__ == "__main__":
         sys.stdout.write(json.dumps({"rejection": str(exc)}))
     except Exception:
         sys.exit(2)
+    sys.stdout.flush()
+    os._exit(0)  # No interpreter finalizers are needed after the isolated result is flushed.

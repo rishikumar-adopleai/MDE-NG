@@ -1,6 +1,7 @@
 import base64
 import binascii
 import io
+import json
 import re
 import stat
 import struct
@@ -11,8 +12,6 @@ from pathlib import PurePosixPath
 from xml.etree import ElementTree
 from xml.parsers import expat
 
-from app.security.errors import SecurityRejection
-
 MAX_FILE_BYTES = 5 * 1024**2
 MAX_XML_BYTES = 2 * 1024**2
 MAX_BATCH_BYTES = 24 * 1024**2
@@ -20,10 +19,18 @@ MAX_ARCHIVE_BYTES = 24 * 1024**2
 MAX_MEMBERS = 64
 MAX_PAGES = 40
 MAX_IMAGE_PIXELS = 12_000_000
+INTAKE_FILE_BYTES = 10 * 1024**2
+INTAKE_XML_BYTES = 7 * 1024**2
+INTAKE_BATCH_BYTES = 50 * 1024**2
+INTAKE_MAX_PAGES = 100
+INTAKE_REFERENCE_BYTES = 4 * 1024**2
+INTAKE_REFERENCE_EXTENSIONS = frozenset({".md", ".json"})
 POLICY_VERSION = "layer4-1"
 MEDIA_TYPES = {
     ".pdf": {"application/pdf"},
     ".xml": {"application/xml", "text/xml"},
+    ".md": {"text/markdown", "text/x-markdown", "text/plain"},
+    ".json": {"application/json", "text/json", "text/plain"},
     ".txt": {"text/plain"},
     ".png": {"image/png"},
     ".jpg": {"image/jpeg"},
@@ -39,7 +46,16 @@ CLINICAL_EXTENSIONS = frozenset({".pdf", ".txt"})
 _RESERVED = re.compile(r"(?i)^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])$")
 
 
+def intake_file_limit(extension: str) -> int:
+    if extension in INTAKE_REFERENCE_EXTENSIONS:
+        return INTAKE_REFERENCE_BYTES
+    return {".xml": INTAKE_XML_BYTES, ".zip": INTAKE_BATCH_BYTES}.get(extension, INTAKE_FILE_BYTES)
+
+
 def reject(reason: str, message: str, status: int = 422) -> None:
+    # The isolated binary parser imports the numeric limits without loading the web stack.
+    from app.security.errors import SecurityRejection
+
     raise SecurityRejection(status, reason, message)
 
 
@@ -62,9 +78,10 @@ def canonical_name(name: str) -> str:
     return unicodedata.normalize("NFKC", name).casefold()
 
 
-def parse_xml(contents: bytes) -> ElementTree.Element:
-    if len(contents) > MAX_XML_BYTES:
-        reject("document_xml_size", "An XML document may be up to 2 MiB.", 413)
+def parse_xml(contents: bytes, *, intake: bool = False) -> ElementTree.Element:
+    limit = INTAKE_XML_BYTES if intake else MAX_XML_BYTES
+    if len(contents) > limit:
+        reject("document_xml_size", f"An XML document may be up to {limit // 1024**2} MiB.", 413)
     try:
         text = contents.decode("utf-8-sig")
     except UnicodeError:
@@ -128,12 +145,14 @@ def decode_upload_base64(value: object) -> bytes:
 
 def validate_document(
     filename: str, content: bytes, declared: str | None = None,
-    *, allowed: frozenset[str] = DOCUMENT_EXTENSIONS,
+    *, allowed: frozenset[str] = DOCUMENT_EXTENSIONS, intake: bool = False,
 ) -> str:
     extension = PurePosixPath(safe_filename(filename)).suffix.lower()
-    if extension not in allowed:
+    if extension not in allowed or (extension in INTAKE_REFERENCE_EXTENSIONS and not intake):
         reject("document_type", "This file type is unsupported for the selected operation.")
     cap = {".xml": MAX_XML_BYTES, ".zip": MAX_ARCHIVE_BYTES}.get(extension, MAX_FILE_BYTES)
+    if intake:
+        cap = intake_file_limit(extension)
     if len(content) > cap:
         reject("document_size", "The source file exceeds the size limit.", 413)
     if not content:
@@ -142,16 +161,24 @@ def validate_document(
     if mime and mime not in MEDIA_TYPES[extension] | {"application/octet-stream"}:
         reject("document_mime", "The declared file type does not match the selected format.")
     if extension == ".xml":
-        parse_xml(content)
-    elif extension == ".txt":
+        parse_xml(content, intake=intake)
+    elif extension in {".txt", ".md", ".json"}:
         try:
             decoded = content.decode("utf-8-sig")
         except UnicodeError:
             reject("document_signature", "The text file must use UTF-8.")
-        if not decoded.strip() or decoded.count("\f") >= MAX_PAGES or any(
+        if not decoded.strip() or decoded.count("\f") >= (INTAKE_MAX_PAGES if intake else MAX_PAGES) or any(
             ord(ch) < 32 and ch not in "\r\n\t\f" for ch in decoded
         ) or decoded.lstrip().startswith(("<", "#!")) or content.startswith(b"%PDF-"):
             reject("document_signature", "The file is not supported plain text.")
+        if extension == ".json":
+            def invalid_constant(value: str):
+                raise ValueError(value)
+
+            try:
+                json.loads(decoded, parse_constant=invalid_constant, parse_int=str, parse_float=str)
+            except (ValueError, RecursionError):
+                reject("document_signature", "The JSON file is malformed or nested too deeply.")
     elif extension == ".webp":
         if not (content.startswith(b"RIFF") and len(content) >= 12 and content[8:12] == b"WEBP"):
             reject("document_signature", "The file data does not match its format.")
@@ -165,11 +192,11 @@ def validate_document(
         if not content.startswith(magic):
             reject("document_signature", "The file data does not match its format.")
         if extension in {".tif", ".tiff"}:
-            _check_tiff_frames(content)
+            _check_tiff_frames(content, INTAKE_MAX_PAGES if intake else MAX_PAGES)
     return extension
 
 
-def _check_tiff_frames(content: bytes) -> None:
+def _check_tiff_frames(content: bytes, page_limit: int = MAX_PAGES) -> None:
     # Validate TIFF IFD chain without hanging on cyclic offsets; allow up to MAX_PAGES frames.
     order = "little" if content.startswith(b"II") else "big"
     offset = int.from_bytes(content[4:8], order)
@@ -185,13 +212,13 @@ def _check_tiff_frames(content: bytes) -> None:
         if not count or end + 4 > len(content):
             reject("document_binary_unsafe", "The TIFF image directory is invalid.")
         frames += 1
-        if frames > MAX_PAGES:
-            reject("document_image_frames", f"TIFF images may contain at most {MAX_PAGES} frames.")
+        if frames > page_limit:
+            reject("document_image_frames", f"TIFF images may contain at most {page_limit} frames.")
         offset = int.from_bytes(content[end:end + 4], order)
 
 
-def archive_documents(content: bytes) -> list[tuple[str, bytes]]:
-    if len(content) > MAX_ARCHIVE_BYTES:
+def archive_documents(content: bytes, *, intake: bool = False) -> list[tuple[str, bytes]]:
+    if len(content) > (INTAKE_BATCH_BYTES if intake else MAX_ARCHIVE_BYTES):
         reject("archive_size", "The ZIP exceeds the upload size limit.", 413)
     entries, identities = [], {}
     spans = []
@@ -254,7 +281,8 @@ def archive_documents(content: bytes) -> list[tuple[str, bytes]]:
                 if is_directory:
                     if member.file_size:
                         reject("archive_member", "A ZIP directory contains unexpected data.")
-                cap = min(MAX_FILE_BYTES, MAX_BATCH_BYTES - total, 100 * max(1, member.compress_size))
+                member_cap = intake_file_limit(PurePosixPath(names[-1]).suffix.lower()) if intake and not is_directory else (INTAKE_FILE_BYTES if intake else MAX_FILE_BYTES)
+                cap = min(member_cap, (INTAKE_BATCH_BYTES if intake else MAX_BATCH_BYTES) - total, 100 * max(1, member.compress_size))
                 if member.file_size > cap:
                     reject("archive_expansion", "The ZIP exceeds the expanded size or compression limit.", 413)
                 encoded = memoryview(content)[start:end]
@@ -276,7 +304,7 @@ def archive_documents(content: bytes) -> list[tuple[str, bytes]]:
                     reject("archive_structure", "The ZIP contains conflicting entry metadata.")
                 if is_directory:
                     continue
-                validate_document(names[-1], expanded)
+                validate_document(names[-1], expanded, intake=intake)
                 total += len(expanded)
                 entries.append((names[-1], expanded))
     except (OSError, ValueError, EOFError, RuntimeError, NotImplementedError, zipfile.BadZipFile, zlib.error):

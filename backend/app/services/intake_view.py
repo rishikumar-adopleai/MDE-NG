@@ -1,4 +1,5 @@
 from collections import defaultdict
+from hashlib import sha256
 
 from app.services.intake_common import example_claimant, is_legacy_example
 
@@ -37,8 +38,76 @@ def linked_documents(state: dict, item: dict) -> list[dict]:
     ]
 
 
+def quarantine_reasons(doc: dict) -> set[str]:
+    if doc.get("isExcluded") or doc.get("classificationStatus") == "excluded":
+        return set()
+    processing = doc.get("processing") or {}
+    quality = doc.get("quality") or {}
+    sections = doc.get("sections") or []
+    codes = set(processing.get("reasonCodes") or []) | set(quality.get("reasonCodes") or [])
+    if doc.get("unreadablePageCount") or any(s.get("unreadable") or s.get("readabilityScore") == 0 for s in sections):
+        codes.add("OCR_TEXT_EMPTY")
+    if quality.get("claimantMatch") == "mismatch" or any(s.get("wrongPatient") or s.get("claimantMatch") == "mismatch" for s in sections):
+        codes.add("CLAIMANT_MISMATCH")
+    if any(s.get("lowConfidenceFallback") and s.get("classificationSource") != "staff_verified" for s in sections) or processing.get("lowConfidenceFallback"):
+        codes.add("LOW_CONFIDENCE_FALLBACK")
+    return codes & {"OCR_TEXT_EMPTY", "CLAIMANT_MISMATCH", "LOW_CONFIDENCE_FALLBACK"}
+
+
+def exception_reasons(issue: dict) -> set[str]:
+    codes = set(issue.get("reasonCodes") or [])
+    codes.add(issue.get("reasonCode"))
+    if issue.get("kind") == "unreadable-pages":
+        codes.add("OCR_TEXT_EMPTY")
+    detail = (issue.get("detail") or "").casefold()
+    if "claimant identity mismatch" in detail or "different claimant" in detail:
+        codes.add("CLAIMANT_MISMATCH")
+    return codes & {"OCR_TEXT_EMPTY", "CLAIMANT_MISMATCH", "LOW_CONFIDENCE_FALLBACK"}
+
+
+def remaining_issue_holds(issue: dict, doc: dict) -> set[str]:
+    reasons = exception_reasons(issue) & quarantine_reasons(doc)
+    if not reasons:
+        return set()
+    section_id = issue.get("sectionId")
+    for section in doc.get("sections") or []:
+        key = section.get("sectionId")
+        if key and (section_id == key or issue["id"].startswith(f"issue-{doc['id']}-{key}-")):
+            return reasons & quarantine_reasons({"sections": [section]})
+    return reasons
+
+
+def inventory_counts(documents: list[dict]) -> dict:
+    active = [d for d in documents if not d.get("isExcluded") and d.get("classificationStatus") != "excluded"]
+    # Exact duplicate uploads may skip extraction. Reuse their original's boundaries.
+    originals = {d.get("sourceHash"): d for d in documents if d.get("sourceHash") and d.get("sections")}
+    unique = set()
+    logical = original_pages = 0
+    for doc in active:
+        digest = doc.get("sourceHash") or (doc.get("quality") or {}).get("sha256")
+        source = originals.get(digest, doc)
+        sections = source.get("sections") or [{}]
+        legacy_pages = {page["page"]: page.get("text", "") for page in (source.get("processing") or {}).get("allPages", [])} if any(
+            sec.get("sectionId") and not sec.get("contentHash") for sec in sections) else {}
+        for sec in sections:
+            if sec.get("isExcluded"):
+                continue
+            logical += 1
+            fingerprint = sec.get("contentHash")
+            if not fingerprint and legacy_pages:
+                numbers = sec.get("pages") or range(sec.get("startPage", 1), sec.get("endPage", 0) + 1)
+                values = [legacy_pages.get(p, "").strip() for p in numbers]
+                if any(values):
+                    fingerprint = sha256("\f".join(values).encode()).hexdigest()
+            unique.add(fingerprint or (digest or doc["id"], sec.get("startPage", 1), sec.get("endPage")))
+        if str(doc.get("sourceReference") or doc.get("title", "")).lower().endswith(".pdf") or (doc.get("quality") or {}).get("format") == "PDF":
+            original_pages += source.get("pageCount", 0)
+    return {"totalPhysicalFiles": len(active), "totalLogicalDocs": logical,
+            "uniqueLogicalDocs": len(unique), "originalPdfPages": original_pages}
+
+
 def has_readable_evidence(documents: list[dict]) -> bool:
-    return any(not document.get("administrativeOnly") and document["classifiedPageCount"] > 0
+    return any(not document.get("isExcluded") and not document.get("administrativeOnly") and document["classifiedPageCount"] > 0
                and document["classificationStatus"] in READABLE_DOCUMENT_STATES
                for document in documents)
 
@@ -118,6 +187,8 @@ def with_intake_views(state: dict) -> dict:
             blocker = "Record the receipt and acknowledgement first."
         elif not documents:
             blocker = "Attach a source document before validating Intake."
+        elif any(quarantine_reasons(doc) for doc in documents):
+            blocker = "Review the held documents. Confirm uncertain categories, verify claimant identity, or replace or exclude unreadable evidence."
         elif open_count:
             blocker = "Resolve or escalate all open exceptions before validating Intake."
         elif pending:
@@ -186,7 +257,7 @@ def with_intake_views(state: dict) -> dict:
                     sec_cat = sec.get("category", d.get("category", "other"))
                     if sec_cat == "va-request":
                         sec_cat = "examination-requests"
-                    sec_is_meta = sec_cat == "examination-requests" or is_meta
+                    sec_is_meta = sec_cat == "examination-requests" or bool(d.get("administrativeOnly"))
                     is_dup_sec = sec.get("isDuplicate", False) and (d["id"] in open_duplicate_exceptions or d.get("classificationStatus") == "needs-human-review")
                     sec_issues = [i for i in sec.get("issues", []) if is_dup_sec or not i.lower().startswith("possible duplicate")]
                     sec_action = (sec.get("actionRequired", False) or sec.get("status") == "needs-human-review" or d.get("classificationStatus") == "needs-human-review") and (is_dup_sec or not sec.get("isDuplicate"))
@@ -204,6 +275,7 @@ def with_intake_views(state: dict) -> dict:
                         "classificationStatus": "indexed" if not sec_action and d.get("classificationStatus") != "needs-human-review" else sec.get("status", "indexed"),
                         "confidence": sec.get("confidence", 95),
                         "readabilityScore": sec.get("readabilityScore", 100),
+                        "lowConfidenceFallback": bool(sec.get("lowConfidenceFallback")),
                         "ocrApplied": sec.get("ocrApplied", False),
                         "ocrConfidence": sec.get("ocrConfidence", 95),
                         "isDuplicate": is_dup_sec,
@@ -238,6 +310,7 @@ def with_intake_views(state: dict) -> dict:
                     "classificationStatus": "indexed" if not doc_action else d.get("classificationStatus", "indexed"),
                     "confidence": 95,
                     "readabilityScore": (d.get("quality", {}) or {}).get("readabilityScore", 100),
+                    "lowConfidenceFallback": bool((d.get("processing") or {}).get("lowConfidenceFallback")),
                     "ocrApplied": (d.get("quality", {}) or {}).get("ocrApplied", False),
                     "ocrConfidence": (d.get("quality", {}) or {}).get("ocrConfidence", 100),
                     "isDuplicate": is_doc_dup,
@@ -302,10 +375,9 @@ def with_intake_views(state: dict) -> dict:
             "metadataDocuments": [d["id"] for d in metadata_docs],
             "logicalDocuments": logical_medical_docs,
             "logicalMetadataDocuments": logical_metadata_docs,
-            "totalPhysicalFiles": len(documents),
+            **inventory_counts(documents),
             "totalPhysicalMedicalFiles": len(medical_docs),
-            "totalLogicalDocs": len(logical_medical_docs),
-            "totalMetadataDocs": len(metadata_docs) + len(logical_metadata_docs),
+            "totalMetadataDocs": len(logical_metadata_docs),
             "totalMedicalPages": med_pages,
             "readableMedicalPages": med_readable,
             "qualityScore": quality_score,
@@ -383,7 +455,13 @@ def with_intake_views(state: dict) -> dict:
             "steps": 1 if not receipt_ready else 2 if pending or not documents else 3 if open_count else 2 if not evidence_ready else 4,
         }
     public_documents = {key: public_document(doc) for key, doc in state["evidenceDocumentsById"].items()}
-    public_exceptions = {key: {**issue, "detail": public_processing_message(issue.get("detail") or issue.get("message") or "")}
-                         for key, issue in state["intakeExceptionsById"].items()}
+    public_exceptions = {}
+    for key, issue in state["intakeExceptionsById"].items():
+        doc = state["evidenceDocumentsById"].get(issue.get("documentId")) or {}
+        public_exceptions[key] = {
+            **issue, "protectedReasons": sorted(exception_reasons(issue)),
+            "outstandingHold": issue["status"] == "resolved" and bool(remaining_issue_holds(issue, doc)),
+            "detail": public_processing_message(issue.get("detail") or issue.get("message") or ""),
+        }
     return {**state, "veteransById": veterans, "evidenceDocumentsById": public_documents, "intakeExceptionsById": public_exceptions,
             "intake": {"queueIds": queue_order, "viewsByEsrId": views}}

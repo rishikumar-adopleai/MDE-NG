@@ -9,7 +9,7 @@ from xml.etree import ElementTree
 
 from sqlalchemy.orm import Session
 
-from app.security.documents.policy import MAX_XML_BYTES, parse_xml
+from app.security.documents.policy import INTAKE_XML_BYTES as MAX_XML_BYTES, parse_xml
 from app.security.errors import PublicError
 from app.services.intake_store import add_case, record, refresh_intake_work, timestamp
 from app.services.reference_store import (
@@ -101,7 +101,7 @@ def exam_management_namespace() -> str:
 def exchange_xml(content: bytes, max_bytes: int = MAX_XML_BYTES) -> ElementTree.Element:
     if not content or len(content) > max_bytes:
         raise ValueError
-    return parse_xml(content)
+    return parse_xml(content, intake=True)
 
 def parse_exam_request(content: bytes) -> ExamRequest:
     try:
@@ -198,8 +198,10 @@ def parse_exam_request(content: bytes) -> ExamRequest:
             reference = (
                 root.findtext(".//{*}SchedulingRequestUniqueIdentifier")
                 or root.attrib.get("examSchedulingRequestUuid")
-                or str(uuid4())
+                or ""
             ).strip()
+            if not reference:
+                raise PublicError(422, "The governing request is missing its ESR identifier.")
             event_id = root.attrib.get("eventUuid") or str(uuid4())
             received = datetime.now(UTC)
 
@@ -263,7 +265,7 @@ def parse_exam_request(content: bytes) -> ExamRequest:
                 contentions.append(ContentionRequest(key, title, classification, tuple(dict.fromkeys(forms))))
             
             if not contentions:
-                contentions.append(ContentionRequest(str(uuid4()), "Medical Condition", "Direct Service Connection", ()))
+                raise PublicError(422, "The governing request contains no active requested contention.")
 
             return ExamRequest(
                 reference=reference,
@@ -287,9 +289,11 @@ def parse_exam_request(content: bytes) -> ExamRequest:
         raise PublicError(422, "Choose a UTF-8 Exam Management 4.7 examination request XML file.") from exc
 
 def import_exam_request(state: dict, request: ExamRequest, original: bytes,
-                        filename: str, actor: str) -> tuple[dict, bool]:
+                        filename: str, actor: str, *, existing_ids=None) -> tuple[dict, bool]:
     digest = sha256(original).hexdigest()
     for existing in state["esrsById"].values():
+        if existing_ids is not None and existing["id"] not in existing_ids:
+            continue
         if existing.get("examManagement", {}).get("esrId") == request.reference:
             if existing["examManagement"]["sourceHash"] != digest:
                 raise PublicError(409, "This ESR already exists with a different source payload.")

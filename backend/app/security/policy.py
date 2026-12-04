@@ -86,15 +86,21 @@ def opaque_id(purpose: str, value: str) -> str:
     return hmac_new(_KEY, f"{purpose}\0{value}".encode(), sha256).hexdigest()
 
 
-def csrf_signing_key(request: Request, configured: bytes | None, allow_ephemeral: bool) -> bytes:
+def csrf_signing_key(
+    request: Request,
+    configured: bytes | None,
+    allow_ephemeral: bool,
+    allow_dev_docker_http: bool = False,
+) -> bytes:
     host = canonical_host(request.headers["host"])
     peer = getattr(request.state, "security_client", "")
     local = is_loopback(host) and is_loopback(peer)
-    if request.scope.get("scheme") != "https" and not local:
+    dev_docker_local = allow_dev_docker_http and is_loopback(host)
+    if request.scope.get("scheme") != "https" and not (local or dev_docker_local):
         raise SecurityRejection(403, "insecure_auth_transport", "Sign-in requires HTTPS.")
     if configured is not None:
         return configured
-    if local and allow_ephemeral:
+    if (local or dev_docker_local) and allow_ephemeral:
         return _EPHEMERAL_CSRF_KEY
     raise SecurityRejection(503, "csrf_key_required", "The account service is unavailable.")
 

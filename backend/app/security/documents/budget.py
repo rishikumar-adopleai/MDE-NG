@@ -18,11 +18,11 @@ def remaining_seconds(cap: float) -> float:
 
 
 @contextmanager
-def document_budget():
+def document_budget(*, intake: bool = False):
     if _deadline.get() is not None:
         yield
         return
-    token = _deadline.set(monotonic() + 60)
+    token = _deadline.set(monotonic() + (100 if intake else 60))
     try:
         yield
     finally:

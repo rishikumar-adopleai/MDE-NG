@@ -83,3 +83,19 @@ test('loose files stay a single request; ZIPs are separate keyboard-selectable p
   assert.equal(selectedPackages(zips).length, 2);
   assert.throws(() => selectedPackages([...files, ...zips]), /Do not mix/);
 });
+
+test('WebP evidence is included in loose uploads and nested claimant folders', async () => {
+  const file = new File(['image'], 'image.WEBP');
+  assert.deepEqual(selectedPackages([file])[0].files, [file]);
+  const [group] = await droppedPackages([folder('Claim', folder('Scans', document(file.name, 'image')))], [], false);
+  assert.deepEqual(group.files.map(item => item.name), [file.name]);
+  assert.equal(group.skipped, 0);
+});
+
+test('empty text placeholders are identified while populated evidence stays selected', () => {
+  const [group] = selectedPackages([new File([], 'empty.TXT'), new File(['notes'], 'notes.md')]);
+  assert.deepEqual(group.emptyTextFiles, ['empty.TXT']);
+  assert.deepEqual(group.files.map(file => file.name), ['notes.md']);
+  assert.equal(group.skipped, 0);
+  assert.equal(group.problem, undefined);
+});

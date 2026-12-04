@@ -148,9 +148,9 @@ def runtime() -> dict:
     return result
 
 
-@router.get("/workspace")
+@router.get("/workspace", response_model=None)
 def get_workspace(db: Session = Depends(get_db),
-                  _user: CurrentUser = Depends(get_current_user)) -> dict:
+                  _user: CurrentUser = Depends(get_current_user)) -> dict | PrivateJSONResponse:
     state = get_state(db, initialize=False)
     if _user.role not in {"staff", "va", "claimant"}:
         raise PublicError(403, "This workspace view is not available for this account.")
@@ -164,7 +164,8 @@ def get_workspace(db: Session = Depends(get_db),
     response = _with_all_views(projected)
     if projected.get("esrsById"):
         prepared(db, _user, "workspace_projection", state=projected)
-    return response
+    # Render large staff snapshots in this synchronous handler's worker thread.
+    return PrivateJSONResponse(response)
 
 
 @router.get("/workspace/work-items/{work_id}")

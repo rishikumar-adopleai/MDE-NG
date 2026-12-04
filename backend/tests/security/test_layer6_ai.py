@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import sqlite3
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -9,9 +10,11 @@ from unittest.mock import Mock, patch
 
 import httpx
 from pydantic import SecretStr
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.api import intake
 from app.models import CaseAccessGrant, DocumentOriginal, OutboxJob, WorkspaceSnapshot
 from app.security.ai.policy import COMMON_PERMISSIONS
 from app.security.ai.runtime import AIPolicyDenied, execution_scope, publication_allowed
@@ -394,6 +397,29 @@ class AIRouteTests(unittest.TestCase):
         self.assertEqual(result.status_code, 200, result.json().get("detail"))
         insight = result.json()["state"]["aiInsightsById"][f"document-review-{self.case}"]
         self.assertEqual(insight["documentReview"]["mode"], "deterministic-only")
+
+    def test_intake_review_retries_save_without_regenerating_checklist(self):
+        self.seed()
+        uri = f"/api/intake/esrs/{self.case}/document-review"
+        save = intake.save_next_state
+        lock = sqlite3.OperationalError("database is locked")
+        lock.sqlite_errorcode = sqlite3.SQLITE_BUSY
+
+        def fail_once_then_save(db, revision, state):
+            if save_attempt.call_count == 1:
+                raise OperationalError(None, None, lock)
+            return save(db, revision, state)
+
+        with (
+            patch.object(settings, "privacy_model_origins", []),
+            patch.object(intake, "local_intake_review", wraps=intake.local_intake_review) as review,
+            patch.object(intake, "save_next_state", side_effect=fail_once_then_save) as save_attempt,
+        ):
+            result = self.fixture.client.post(uri, headers=self.headers)
+
+        self.assertEqual(result.status_code, 200, result.json().get("detail"))
+        self.assertEqual(save_attempt.call_count, 2)
+        review.assert_called_once()
 
     def test_practice_triage_sends_only_counts_through_api_and_worker(self):
         self.seed(text="Confidential-looking synthetic evidence. Right knee pain.", all_stages=True)
