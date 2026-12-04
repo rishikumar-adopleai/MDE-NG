@@ -97,6 +97,7 @@ class Settings(BaseSettings):
     auth_max_active_sessions: int = Field(default=3, ge=1, le=10)
     auth_csrf_signing_secret: SecretStr | None = None
     auth_allow_ephemeral_csrf: bool = True
+    auth_allow_dev_docker_http: bool = False
     auth_csrf_token_ttl_seconds: int = Field(default=300, ge=15, le=900)
     auth_jwt_clock_skew_seconds: int = Field(default=0, ge=0, le=120)
     frontend_origin: str = "http://localhost:5173"
@@ -107,7 +108,7 @@ class Settings(BaseSettings):
     auth_body_limit_bytes: int = Field(default=16 * 1024, ge=1024, le=64 * 1024)
     api_body_limit_bytes: int = Field(default=2 * 1024**2, ge=1024, le=8 * 1024**2)
     clinical_upload_limit_bytes: int = Field(default=8 * 1024**2, ge=1024, le=32 * 1024**2)
-    intake_upload_limit_bytes: int = Field(default=32 * 1024**2, ge=1024, le=64 * 1024**2)
+    intake_upload_limit_bytes: int = Field(default=51 * 1024**2, ge=1024, le=64 * 1024**2)
     api_rate_per_minute: int = Field(default=180, ge=1, le=10_000)
     client_rate_per_minute: int = Field(default=1200, ge=1, le=10_000)
     health_rate_per_minute: int = Field(default=120, ge=1, le=10_000)
@@ -168,6 +169,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def configure_authentication(self):
+        if self.auth_allow_dev_docker_http and self.app_env != "dev":
+            raise ValueError("AUTH_ALLOW_DEV_DOCKER_HTTP is restricted to development mode.")
         if self.auth_password_min_length > self.auth_password_max_length:
             raise ValueError("The minimum password length cannot exceed the maximum.")
         if not (

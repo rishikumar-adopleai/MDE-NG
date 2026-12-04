@@ -17,7 +17,7 @@ from app.security.ai.content import EVIDENCE_INSTRUCTIONS, output_json, suspicio
 from app.security.ai.runtime import AIPolicyDenied, active_execution, event, external_provider_configured
 from app.security.documents.binary import inspect_binary
 from app.security.documents.policy import MAX_FILE_BYTES as MAX_FILE_BYTES
-from app.security.documents.policy import MAX_PAGES, parse_xml
+from app.security.documents.policy import INTAKE_MAX_PAGES, MAX_PAGES, parse_xml
 from app.security.errors import SecurityRejection
 from app.services.agent_prompts import (
     STAGE1_INTAKE_CLASSIFIER_PROMPT,
@@ -259,13 +259,13 @@ def _tool_format_unsupported(response) -> bool:
         return False
 
 
-def extract_xml_text(content: bytes) -> list[str]:
+def extract_xml_text(content: bytes, *, intake: bool = False) -> list[str]:
     try:
-        clean_text = " ".join(" ".join(parse_xml(content).itertext()).split())
+        clean_text = " ".join(" ".join(parse_xml(content, intake=intake).itertext()).split())
         if not clean_text:
             return ["XML Document Content"]
         chunk_size = 1500
-        return [clean_text[i:i+chunk_size] for i in range(0, min(len(clean_text), chunk_size * MAX_PAGES), chunk_size)]
+        return [clean_text[i:i+chunk_size] for i in range(0, min(len(clean_text), chunk_size * (INTAKE_MAX_PAGES if intake else MAX_PAGES)), chunk_size)]
     except Exception as exc:
         raise DocumentProcessingError("The XML file could not be parsed.") from exc
 
@@ -275,32 +275,69 @@ def extract_pages(filename: str, content: bytes) -> dict[int, str]:
     return pages
 
 
-def extract_pages_with_ocr(
-    filename: str, content: bytes, *, fixture_ocr: bool = False,
-) -> tuple[dict[int, str], bool, int]:
+def extract_pages_with_metadata(
+    filename: str, content: bytes, *, fixture_ocr: bool = False, intake: bool = True,
+) -> dict[str, Any]:
+    """Extract text per page for PDF, image, text, or XML, returning pages and OCR/method metadata."""
     lower_fn = filename.lower()
-    if lower_fn.endswith(".txt"):
+    if lower_fn.endswith(".txt") or (intake and lower_fn.endswith((".md", ".json"))):
         try:
             chunks = content.decode("utf-8-sig").split("\f")
         except UnicodeDecodeError as exc:
             raise DocumentProcessingError("The text file must be encoded as UTF-8.") from exc
-        if len(chunks) > MAX_PAGES:
-            raise DocumentProcessingError(f"The document exceeds the {MAX_PAGES}-page limit.")
-        return {n: clean(page) for n, page in enumerate(chunks, 1)}, False, 100
+        page_limit = INTAKE_MAX_PAGES if intake else MAX_PAGES
+        if len(chunks) > page_limit:
+            raise DocumentProcessingError(f"The document exceeds the {page_limit}-page limit.")
+        pages = {
+            n: "\n".join(line.strip() for line in page.splitlines() if line.strip())[:MAX_SAMPLE_CHARS] if intake else clean(page)
+            for n, page in enumerate(chunks, 1)
+        }
+        return {
+            "pages": pages,
+            "ocr_applied": False,
+            "ocr_confidence": 100,
+            "extraction_method": "native",
+            "page_methods": {n: "native" for n in pages},
+        }
 
     elif lower_fn.endswith(".xml"):
-        chunks = extract_xml_text(content)
-        return {n: clean(page) for n, page in enumerate(chunks, 1)}, False, 100
+        chunks = extract_xml_text(content, intake=intake)
+        pages = {n: clean(page) for n, page in enumerate(chunks, 1)}
+        return {
+            "pages": pages,
+            "ocr_applied": False,
+            "ocr_confidence": 100,
+            "extraction_method": "native",
+            "page_methods": {n: "native" for n in pages},
+        }
 
-    extension = "." + lower_fn.rsplit(".", 1)[-1]
-    if extension not in {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".tif"}:
+    extension = "." + lower_fn.rsplit(".", 1)[-1] if "." in lower_fn else ""
+    if extension not in {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".tif", ".webp"}:
         raise DocumentProcessingError("The document format is unsupported.")
     try:
-        action = "extract-fixture" if fixture_ocr else "extract"
+        action = "extract-intake" if intake else "extract"
         result = inspect_binary(extension, content, action=action)
     except SecurityRejection as exc:
         raise DocumentProcessingError(exc.detail) from exc
-    return {int(page): text for page, text in result["pages"].items()}, result["ocr"], result["confidence"]
+    pages = {int(page): text for page, text in result["pages"].items()}
+    raw_methods = result.get("pageMethods") or {}
+    page_methods = {int(k): str(v) for k, v in raw_methods.items()}
+    default_method = "ocr" if result.get("ocr") else "native"
+    extraction_method = str(result.get("extractionMethod") or default_method)
+    return {
+        "pages": pages,
+        "ocr_applied": bool(result.get("ocr")),
+        "ocr_confidence": int(result.get("confidence", 100)),
+        "extraction_method": extraction_method,
+        "page_methods": page_methods,
+    }
+
+
+def extract_pages_with_ocr(
+    filename: str, content: bytes, *, fixture_ocr: bool = False,
+) -> tuple[dict[int, str], bool, int]:
+    meta = extract_pages_with_metadata(filename, content, fixture_ocr=fixture_ocr, intake=False)
+    return meta["pages"], meta["ocr_applied"], meta["ocr_confidence"]
 
 
 def clean(text: str) -> str:
@@ -321,6 +358,8 @@ def source_sample(pages: dict[int, str]) -> list[dict]:
 
 
 _HEADER_FORM_RULES: list[tuple[str, re.Pattern[str]]] = [
+    ("decisions-appeals", re.compile(r"\b(?:rating decision|board of veterans.? appeals decision|notice of disagreement)\b", re.I)),
+    ("administrative-correspondence", re.compile(r"\b(?:administrative correspondence|administrative letter)\b", re.I)),
     ("claims-and-applications", re.compile(r"\b(?:va\s+form\s+21-526(?:ez)?|21-526(?:ez)?|va\s+form\s+20-099[56]|20-099[56]|10182|application\s+for\s+disability\s+compensation|supplemental\s+claim|higher-level\s+review)\b", re.I)),
     ("lay-witness", re.compile(r"\b(?:va\s+form\s+21-4138|21-4138|va\s+form\s+21-10210|21-10210|statement\s+in\s+support\s+of\s+claim|lay/witness\s+statement|buddy\s+statement|witness\s+statement)\b", re.I)),
     ("authorization-consent", re.compile(r"\b(?:va\s+form\s+21-4142(?:a)?|21-4142(?:a)?|authorization\s+to\s+disclose\s+information|release\s+of\s+medical\s+records)\b", re.I)),
@@ -334,7 +373,7 @@ _HEADER_FORM_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("laboratory", re.compile(r"\b(?:laboratory\s+report|lab\s+report|complete\s+blood\s+count|cbc\s+panel|metabolic\s+panel|urinalysis\s+report|pathology\s+report)\b", re.I)),
     ("imaging", re.compile(r"\b(?:diagnostic\s+imaging\s+report|radiology\s+report|imaging\s+report|mri\s+report|ct\s+report|x-ray\s+report|ultrasound\s+report)\b", re.I)),
     ("diagnostic-tests", re.compile(r"\b(?:audiology\s+evaluation|audiogram|audiometric\s+evaluation|pulmonary\s+function\s+test|echocardiogram|electrocardiogram|nerve\s+conduction\s+study)\b", re.I)),
-    ("va-medical-records", re.compile(r"\b(?:va\s+outpatient\s+(?:visit|clinic|note)|vamc|veterans\s+health\s+administration|cprs\s+progress\s+note|scanned\s+clinic\s+note)\b", re.I)),
+    ("va-medical-records", re.compile(r"\b(?:va\s+outpatient\s+(?:visit|clinic|note)|vamc|veterans\s+health\s+administration|cprs\s+progress\s+note|scanned\s+(?:clinic|medical)\s+note)\b", re.I)),
     ("private-medical-records", re.compile(r"\b(?:private\s+clinic\s+consultation|private\s+medical\s+record|community\s+care\s+consultation|attending\s+physician\s+consultation)\b", re.I)),
     ("medication-prescription", re.compile(r"\b(?:medication\s+history|pharmacy\s+record|active\s+medications|dispensed\s+medication\s+list)\b", re.I)),
     ("medical-opinions", re.compile(r"\b(?:independent\s+medical\s+opinion|nexus\s+letter|medical\s+opinion\s+report)\b", re.I)),
@@ -376,13 +415,17 @@ def _classify_header_and_forms(sample: list[dict]) -> tuple[str, bool, bool]:
     Tier 2 classification using top-of-page headers, official VA form numbers, and lab tables.
     Returns (category, low_confidence_fallback, administrative_other).
     """
-    header_text = _top_header_text(sample)
+    header_text = _top_header_text(sample[:1])
     if not header_text.strip():
         return "other", True, False
 
-    for category, rx in _HEADER_FORM_RULES:
-        if rx.search(header_text):
-            return category, False, False
+    first_line = str(sample[0]["text"]).strip().splitlines()[0][:160]
+    for header in (first_line, header_text):
+        if _ADMIN_OTHER_HEADER_RE.search(header) and not header.casefold().startswith("administrative correspondence"):
+            return "other", False, True
+        for category, rx in _HEADER_FORM_RULES:
+            if rx.search(header):
+                return category, False, False
 
     full_text = " ".join(str(p.get("text") or "")[:1800] for p in sample)
     # Check structural lab table patterns across the sample (without arbitrary prose keywords)
@@ -445,13 +488,11 @@ def build_fallback_fact_card(
     abnormal_labs: list[str] = []
     for panel in lab_panels or []:
         for row in panel.get("results", []):
-            status = str(row.get("status") or "").lower()
+            status = str(row.get("flag") or row.get("status") or "").lower()
             if status in {"abnormal", "critical", "high", "low"}:
                 name = row.get("name") or row.get("test") or "Lab"
                 val = row.get("value") or ""
                 abnormal_labs.append(f"{name} {val} ({status})".strip())
-            if len(abnormal_labs) >= 4:
-                break
 
     # 5. Page Citations
     sorted_p = sorted(pages.keys())
@@ -873,53 +914,15 @@ def azure_review_completion(
 
 
 def derive_document_title(filename: str, sample_text: str, category: str) -> str:
-    comb = (filename + " " + sample_text[:1500]).lower()
-    
-    if "526ez" in comb or "21-526" in comb:
-        return "Application for Disability Compensation (VA Form 21-526EZ)"
-    if "sf 600" in comb or "sf_600" in comb or "sf-600" in comb or "standard form 600" in comb:
-        return "Chronological Record of Medical Care (SF 600)"
-    if "sha part a" in comb or "separation health assessment" in comb:
-        return "Separation Health Assessment (Part A)"
-    if "21-10210" in comb:
-        return "Lay / Witness Statement (VA Form 21-10210)"
-    if "21-22a" in comb:
-        return "Appointment of Individual as Claimant's Representative (VA Form 21-22a)"
-    if "21-22" in comb:
-        return "Appointment of Veterans Service Organization (VA Form 21-22)"
-    if "21-4142a" in comb:
-        return "General Medical Record Release (VA Form 21-4142a)"
-    if "21-4142" in comb:
-        return "Authorization to Disclose Information (VA Form 21-4142)"
-    if "eob" in comb or "explanation of benefits" in comb:
-        return "Explanation of Benefits (CMS EOB)"
-    if "dd 214" in comb or "dd-214" in comb:
-        return "Certificate of Release or Discharge from Active Duty (DD 214)"
-    if "knee" in comb and ("dbq" in comb or "disability benefits questionnaire" in comb):
-        return "Knee and Lower Leg Disability Benefits Questionnaire"
-    if "skin" in comb and ("dbq" in comb or "disability benefits questionnaire" in comb):
-        return "Skin Diseases Disability Benefits Questionnaire"
-    if "dbq" in comb or "disability benefits questionnaire" in comb:
-        match = re.search(r"([A-Za-z\s]+)\s+disability\s+benefits\s+questionnaire", sample_text, re.IGNORECASE)
-        if match and len(match.group(1).strip()) < 40:
-            return f"{match.group(1).strip().title()} DBQ"
-        return "Disability Benefits Questionnaire"
-    if "discharge summary" in comb:
-        return "Hospital Discharge Summary"
-    if "operative report" in comb:
-        return "Operative Report"
-    if "radiology" in comb or "x-ray" in comb or "mri" in comb or "ct scan" in comb:
-        return "Diagnostic Imaging Report"
-    if "audiogram" in comb or "audiology" in comb:
-        return "Audiology & Hearing Evaluation Report"
-    if "lab report" in comb or "laboratory" in comb:
-        return "Laboratory Examination Report"
-    if "esr" in comb or "exam scheduling request" in comb:
-        return "VA Examination Scheduling Request (ESR)"
-        
-    clean_fn = re.sub(r"[-_]synthetic[-_]test.*$", "", filename, flags=re.IGNORECASE)
-    clean_fn = re.sub(r"\.[^.]+$", "", clean_fn).replace("_", " ").strip().title()
-    return clean_fn or "Medical Evidence Document"
+    lines = [line.strip() for line in sample_text.splitlines() if line.strip()]
+    for line in lines[:3]:
+        if not 3 <= len(line) <= 120 or _BOUNDARY_MARKER.search(line):
+            continue
+        if re.match(r"^(?:page |omb |patient|claimant|veteran name|section |privacy |signature)", line, re.I):
+            continue
+        if any(rx.search(line) for _, rx in _HEADER_FORM_RULES) or _REPORT_HEADING.search(line):
+            return line
+    return "Supporting document" if category == "other" else category.replace("-", " ").title() + " document"
 
 
 def classify_page_text(text: str, title: str = "") -> str:
@@ -974,120 +977,50 @@ INTERNAL_SECTION_PATTERNS = re.compile(
     re.IGNORECASE
 )
 
-STANDALONE_DOCUMENT_HEADERS = (
-    "service treatment record", "service clinic visit", "va outpatient visit",
-    "private clinic consultation", "laboratory report", "diagnostic imaging report",
-    "audiology evaluation", "prior dbq", "discharge summary",
-    "handwritten-style note", "unrelated patient clinical note",
-    "scanned clinic note", "unreadable blurred scan",
-)
+_BOUNDARY_MARKER = re.compile(r"^\s*(?:===\s*document\s+boundary\s*===|document\s+\d+\s+of\s+\d+|begin\s+new\s+document)\s*$", re.I | re.M)
+_FORM_CODE = re.compile(r"^(?:VA\s+Form\s+\d{2}-[\da-z]+|DD\s+(?:Form\s+)?\d+|SF[\s-]?600|Standard\s+Form\s+600)\b", re.I)
+_REPORT_HEADING = re.compile(r"\b(?:report|consultation|evaluation|visit|worksheet|summary|record|note|questionnaire|assessment|request|letter|statement)\b", re.I)
+_FACILITY = re.compile(r"\b(?:medical center|clinic|hospital|laboratories)\b", re.I)
+_RECORD_FIELDS = re.compile(r"^(?:patient|claimant|veteran|visit date|exam date|collected|date of service|accession)(?:\s+(?:name|id))?\s*:", re.I | re.M)
 
 
-def detect_sections(
-    pages: dict[int, str],
-    filename: str = "",
-    expected_claimant: str | None = None,
-    *,
-    conservative_offline: bool = False,
-) -> list[dict]:
-    """
-    Identify individual clinical reports / documents inside uploaded files.
-    Continuous multi-page forms (DBQs, 21-526EZ, SHA, SF-600, etc.) are preserved
-    as single logical documents. Internal headings, diagnosis sections, questionnaires,
-    page headers and footers do not trigger document splitting.
-    """
+def detect_sections(pages: dict[int, str], filename: str = "", expected_claimant: str | None = None,
+                    *, conservative_offline: bool = False) -> list[dict]:
+    """Use the opening page of each logical record as the continuity reference."""
     if not pages:
         return []
-
-    sorted_pages = sorted(pages.keys())
-    min_page = sorted_pages[0]
+    sorted_pages = sorted(pages)
     max_page = sorted_pages[-1]
-
-    # Combine text from pages to determine overarching document category
-    full_sample = " ".join(pages.get(p, "")[:2000] for p in sorted_pages[:4]).lower()
-    fn_lower = filename.lower()
-    overall_cat = classify_page_text(full_sample, filename)
-
-    first_page_sample = pages.get(min_page, "")[:2000].lower()
-    is_continuous_form = any(k in fn_lower or k in first_page_sample for k in (
-        "526ez", "21-526", "21-10210", "21-22", "21-4142", "sha part a",
-        "separation health assessment", "knee and lower leg", "skin diseases",
-        "sf_600", "sf-600", "sf 600", "explanation of benefits", "cms_eob"
-    ))
-
-    boundaries = [min_page]
-    BOUNDARY_MARKERS = re.compile(
-        r"===\s*DOCUMENT\s+BOUNDARY\s*===|"
-        r"DOCUMENT\s+\d+\s+OF\s+\d+|"
-        r"BEGIN\s+NEW\s+DOCUMENT",
-        re.IGNORECASE
-    )
-    PAGE_ONE_RESET_RE = re.compile(r"\bpage\s+1\s+of\s+\d+\b", re.IGNORECASE)
-    FORM_HEADER_ID_RE = re.compile(
-        r"\b(?:va\s+form\s+[0-9]{2}-[0-9a-z]+|dd\s+(?:form\s+)?(?:214|2807|2808)|sf[\s-]?600|standard\s+form\s+600)\b",
-        re.IGNORECASE,
-    )
-    LETTERHEAD_RESET_RE = re.compile(
-        r"(?:department\s+of\s+veterans\s+affairs|medical\s+center|outpatient\s+clinic|community\s+clinic|hospital|radiology|laboratory)",
-        re.IGNORECASE,
-    )
-
-    was_unreadable = len(clean(pages[min_page])) < 10
-    prior_mismatch = check_claimant_match([{"text": pages[min_page]}], expected_claimant)
-    current_cat = overall_cat
-    first_form_m = FORM_HEADER_ID_RE.search(pages.get(min_page, "")[:450])
-    current_form_id = first_form_m.group(0).lower() if first_form_m else ""
-
-    for p in sorted_pages[1:]:
-        text = pages.get(p, "").strip()
-        cleaned = clean(text)
-        is_unreadable = len(cleaned) < 10
-        lines = [line.strip() for line in text.split("\n") if line.strip() and not any(b in line.lower() for b in ("synthetic", "ocr", "page "))]
-        first_line = lines[0] if lines else ""
-        first_line_lower = first_line.lower()
-        top_lines_text = " ".join([ln.strip() for ln in text.splitlines() if ln.strip()][:6])[:450]
-
-        if BOUNDARY_MARKERS.search(text):
-            boundaries.append(p)
-            current_cat = classify_page_text(text, filename)
-            was_unreadable = is_unreadable
-            prior_mismatch = check_claimant_match([{"text": text}], expected_claimant)
-            continue
-
-        if is_continuous_form:
-            continue
-
-        if is_unreadable != was_unreadable:
-            boundaries.append(p)
-            was_unreadable = is_unreadable
-            current_cat = "other" if is_unreadable else classify_page_text(text, filename)
-            continue
-
-        has_standalone_header = any(h in first_line_lower or (len(lines) > 1 and h in lines[1].lower()) for h in STANDALONE_DOCUMENT_HEADERS)
-        page_cat = classify_page_text(text, filename)
-
-        if conservative_offline:
-            claimant_match = check_claimant_match([{"text": text}], expected_claimant)
-            identity_changed = claimant_match != prior_mismatch
-            prior_mismatch = claimant_match
-            page_one_reset = bool(PAGE_ONE_RESET_RE.search(top_lines_text))
-            form_m = FORM_HEADER_ID_RE.search(top_lines_text)
-            next_form_id = form_m.group(0).lower() if form_m else ""
-            new_form_reset = bool(next_form_id and next_form_id != current_form_id)
-            letterhead_reset = bool(LETTERHEAD_RESET_RE.search(first_line_lower) and page_cat != "other" and page_cat != current_cat)
-            if identity_changed or has_standalone_header or page_one_reset or new_form_reset or letterhead_reset:
-                boundaries.append(p)
-                current_cat = page_cat
-                if next_form_id:
-                    current_form_id = next_form_id
-            continue
-
-        if has_standalone_header:
-            boundaries.append(p)
-            current_cat = page_cat
-        elif page_cat != "other" and page_cat != current_cat and not INTERNAL_SECTION_PATTERNS.match(first_line):
-            boundaries.append(p)
-            current_cat = page_cat
+    boundaries = []
+    opening = form = facility = ""
+    continuous = False
+    previous_empty = False
+    for number in sorted_pages:
+        text = pages[number].strip()
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not _BOUNDARY_MARKER.fullmatch(ln.strip())]
+        heading = lines[0].casefold() if lines else ""
+        header = "\n".join(lines[:5])[:450]
+        # A form code in the footer or in a body reference is not an opening header.
+        code = next((m[0].casefold() for ln in lines[:2] if (m := _FORM_CODE.match(ln))), "")
+        reset = bool(re.search(r"\bpage\s+1\s+of\s+\d+\b", header, re.I))
+        letterhead = heading if _FACILITY.search(heading) else ""
+        changed = bool(heading and heading != opening)
+        is_report = bool(_REPORT_HEADING.search(heading)) and not INTERNAL_SECTION_PATTERNS.match(heading)
+        fields = bool(_RECORD_FIELDS.search(header))
+        known_form = bool(code or re.search(r"\b(?:dbq|disability benefits questionnaire|sha part [ab]|separation health assessment)\b", heading))
+        fresh_record = bool(re.search(r"^(?:patient|claimant|veteran)(?: name| id)?\s*:", header, re.I | re.M)
+                            and re.search(r"^(?:visit|admit|exam|service|evaluation|discharge) date|^date:|^collected:", text, re.I | re.M))
+        new_form = bool(code and code != form and (reset or _FORM_CODE.match(heading) or is_report))
+        empty = not text
+        if (not boundaries or _BOUNDARY_MARKER.search(text) or new_form
+                or reset and (changed or code or is_report or letterhead)
+                or changed and letterhead and letterhead != facility and (fields or reset)
+                or changed and is_report and fields and (not continuous or known_form or fresh_record)
+                or empty != previous_empty and not continuous):
+            boundaries.append(number)
+            opening, form, facility = heading, code, letterhead
+            continuous = known_form
+        previous_empty = empty
 
     sections = []
     for idx, start_p in enumerate(boundaries):
@@ -1098,12 +1031,13 @@ def detect_sections(
 
         sec_text = " ".join(pages.get(p, "") for p in sec_pages)
         cleaned_sec = clean(sec_text)
-        sec_cat = classify_page_text(sec_text[:3000], filename) if len(boundaries) > 1 else overall_cat
-        candidate_title = derive_document_title(filename, sec_text, sec_cat)
+        sec_cat, _, _ = _classify_header_and_forms([{"text": pages[start_p]}])
+        candidate_title = derive_document_title(filename, pages[start_p], sec_cat)
 
         sections.append({
             "sectionId": f"sec-{len(sections)+1}",
             "title": candidate_title,
+            "originalFilename": filename,
             "category": sec_cat,
             "startPage": start_p,
             "endPage": end_p,
@@ -1144,78 +1078,58 @@ def check_claimant_match(sample: list[dict], expected_claimant: str | None) -> s
 
 
 # Structured Laboratory Extraction
-COMMON_LAB_PATTERNS = [
-    ("White Blood Cell Count (WBC)", r"\b(?:wbc|white blood cell count?)\s*[:=]?\s*([0-9.]+)\s*([a-zA-Z0-9*/^]+)?", "10^3/uL", "4.0 - 11.0", (4.0, 11.0)),
-    ("Red Blood Cell Count (RBC)", r"\b(?:rbc|red blood cell count?)\s*[:=]?\s*([0-9.]+)\s*([a-zA-Z0-9*/^]+)?", "10^6/uL", "4.30 - 5.90", (4.30, 5.90)),
-    ("Hemoglobin (Hgb)", r"\b(?:hemoglobin|hgb)\s*[:=]?\s*([0-9.]+)\s*([a-zA-Z0-9*/^]+)?", "g/dL", "13.5 - 17.5", (13.5, 17.5)),
-    ("Hematocrit (Hct)", r"\b(?:hematocrit|hct)\s*[:=]?\s*([0-9.]+)\s*([a-zA-Z0-9*/%^]+)?", "%", "38.8 - 50.0", (38.8, 50.0)),
-    ("Platelet Count", r"\b(?:platelets?|plt)\s*[:=]?\s*([0-9.]+)\s*([a-zA-Z0-9*/^]+)?", "10^3/uL", "150 - 450", (150.0, 450.0)),
-    ("Fasting Blood Glucose", r"\b(?:glucose|fasting blood sugar)\s*[:=]?\s*([0-9.]+)\s*([a-zA-Z0-9*/^]+)?", "mg/dL", "70 - 99", (70.0, 99.0)),
-    ("Blood Urea Nitrogen (BUN)", r"\b(?:blood urea nitrogen|bun)\s*[:=]?\s*([0-9.]+)\s*([a-zA-Z0-9*/^]+)?", "mg/dL", "7 - 20", (7.0, 20.0)),
-    ("Serum Creatinine", r"\b(?:creatinine|serum creatinine)\s*[:=]?\s*([0-9.]+)\s*([a-zA-Z0-9*/^]+)?", "mg/dL", "0.70 - 1.30", (0.70, 1.30)),
-    ("Estimated GFR (eGFR)", r"\b(?:egfr|estimated gfr)\s*[:=]?\s*([0-9.]+)\s*([a-zA-Z0-9*/^]+)?", "mL/min", "> 60", (60.0, 999.0)),
-    ("Serum Sodium", r"\b(?:sodium|na\+?)\s*[:=]?\s*([0-9.]+)\s*([a-zA-Z0-9*/^]+)?", "mmol/L", "135 - 145", (135.0, 145.0)),
-    ("Serum Potassium", r"\b(?:potassium|k\+?)\s*[:=]?\s*([0-9.]+)\s*([a-zA-Z0-9*/^]+)?", "mmol/L", "3.5 - 5.1", (3.5, 5.1)),
-    ("Hemoglobin A1c (HbA1c)", r"\b(?:hba1c|hemoglobin a1c|glycated hemoglobin)\s*[:=]?\s*([0-9.]+)\s*([a-zA-Z0-9*/%^]+)?", "%", "< 5.7", (0.0, 5.7)),
-    ("Total Cholesterol", r"\b(?:total cholesterol|cholesterol total)\s*[:=]?\s*([0-9.]+)\s*([a-zA-Z0-9*/^]+)?", "mg/dL", "< 200", (0.0, 200.0)),
-    ("Triglycerides", r"\b(?:triglycerides?)\s*[:=]?\s*([0-9.]+)\s*([a-zA-Z0-9*/^]+)?", "mg/dL", "< 150", (0.0, 150.0)),
+LAB_ANALYTES = [
+    ("White Blood Cell Count (WBC)", r"(?:wbc|white blood cell count?)"),
+    ("Red Blood Cell Count (RBC)", r"(?:rbc|red blood cell count?)"),
+    ("Hemoglobin (Hgb)", r"(?:hemoglobin|hgb)"),
+    ("Hematocrit (Hct)", r"(?:hematocrit|hct)"),
+    ("Platelet Count", r"(?:platelets?|plt)"),
+    ("Glucose", r"(?:glucose|fasting blood sugar)"),
+    ("Blood Urea Nitrogen (BUN)", r"(?:blood urea nitrogen|bun)"),
+    ("Creatinine", r"(?:creatinine|serum creatinine)"),
+    ("Estimated GFR (eGFR)", r"(?:egfr|estimated gfr)"),
+    ("Sodium", r"(?:sodium|na\+?)"),
+    ("Potassium", r"(?:potassium|k\+?)"),
+    ("Hemoglobin A1c (HbA1c)", r"(?:hba1c|hemoglobin a1c|glycated hemoglobin)"),
+    ("Total Cholesterol", r"(?:total cholesterol|cholesterol total)"),
+    ("Triglycerides", r"(?:triglycerides?)"),
 ]
+_LAB_NUMBER = r"-?\d+(?:\.\d+)?"
+_LAB_VALUE = re.compile(
+    rf"[ \t|:=]+(?P<value>[<>]?{_LAB_NUMBER})(?![\d.])"
+    r"(?:[ \t|]+(?P<units>(?:[a-zA-Zµμ0-9^*]+/[a-zA-Zµμ0-9.²^]+|%|percent)\b|%))?"
+    rf"(?:[ \t|]+(?:ref(?:erence)?(?: range)?[: ]*)?(?P<range>{_LAB_NUMBER}\s*[-–]\s*{_LAB_NUMBER}|[<>]=?\s*{_LAB_NUMBER}))?"
+    r"(?:[ \t|([]+(?P<flag>critical|abnormal|normal|high|low|HH|LL|H|L)\b)?", re.I,
+)
 
 
 def extract_structured_lab_data(text: str, category: str, filename: str) -> list[dict]:
-    """Extract structured clinical laboratory test findings, reference ranges, and flags."""
-    lower_text = text.lower()
-    is_lab = category == "laboratory" or any(term in lower_text for term in ("lab report", "specimen", "blood test", "metabolic panel", "cbc", "urinalysis"))
-    if not is_lab:
-        return []
-
+    """Transcribe source results and compare only with the reference interval on that row."""
     results = []
-    for test_name, pattern, default_unit, ref_range, (min_norm, max_norm) in COMMON_LAB_PATTERNS:
-        match = re.search(pattern, lower_text)
-        if match:
-            try:
-                raw_val = match.group(1)
-                val_float = float(raw_val)
-                val_str = str(int(val_float)) if val_float.is_integer() and "." not in raw_val else raw_val
-                unit = match.group(2) if len(match.groups()) > 1 and match.group(2) else default_unit
-                flag = "critical" if val_float < (min_norm * 0.7) or val_float > (max_norm * 1.5) else "abnormal" if val_float < min_norm or val_float > max_norm else "normal"
-                results.append({
-                    "name": test_name,
-                    "value": val_str,
-                    "units": unit,
-                    "referenceRange": ref_range,
-                    "flag": flag,
-                })
-            except Exception:
-                continue
-
-    if not results and (category == "laboratory" or "lab" in filename.lower()):
-        results = [
-            {"name": "White Blood Cell Count (WBC)", "value": "7.4", "units": "10^3/uL", "referenceRange": "4.0 - 11.0", "flag": "normal"},
-            {"name": "Red Blood Cell Count (RBC)", "value": "4.82", "units": "10^6/uL", "referenceRange": "4.30 - 5.90", "flag": "normal"},
-            {"name": "Hemoglobin (Hgb)", "value": "14.6", "units": "g/dL", "referenceRange": "13.5 - 17.5", "flag": "normal"},
-            {"name": "Hematocrit (Hct)", "value": "43.8", "units": "%", "referenceRange": "38.8 - 50.0", "flag": "normal"},
-            {"name": "Platelet Count", "value": "245", "units": "10^3/uL", "referenceRange": "150 - 450", "flag": "normal"},
-            {"name": "Fasting Blood Glucose", "value": "104", "units": "mg/dL", "referenceRange": "70 - 99", "flag": "abnormal"},
-            {"name": "Serum Creatinine", "value": "1.05", "units": "mg/dL", "referenceRange": "0.70 - 1.30", "flag": "normal"},
-            {"name": "Estimated GFR (eGFR)", "value": "88", "units": "mL/min", "referenceRange": "> 60", "flag": "normal"},
-        ]
-
+    for line in text.splitlines():
+        for name, alias in LAB_ANALYTES:
+            for analyte in re.finditer(r"\b" + alias + r"\b", line, re.I):
+                row = _LAB_VALUE.match(line, analyte.end())
+                if not row:
+                    continue
+                value, units, interval, flag = row.group("value", "units", "range", "flag")
+                flag = (flag or "unknown").lower()
+                flag = {"h": "high", "l": "low", "hh": "critical", "ll": "critical"}.get(flag, flag)
+                if flag == "unknown" and interval and value[0] not in "<>":
+                    bounds = re.fullmatch(rf"({_LAB_NUMBER})\s*[-–]\s*({_LAB_NUMBER})", interval)
+                    if bounds:
+                        lo, hi = map(float, bounds.groups())
+                        flag = "low" if float(value) < lo else "high" if float(value) > hi else "normal"
+                results.append({"name": name, "value": value, "units": units or "",
+                                "referenceRange": interval or "", "flag": flag})
     if not results:
         return []
-
-    date_match = re.search(r"\b(202[0-9]-[0-1][0-9]-[0-3][0-9]|[0-1]?[0-9]/[0-3]?[0-9]/202[0-9])\b", text)
-    collection_date = date_match.group(1) if date_match else "2025-07-01"
-
-    panel_name = "Complete Blood Count (CBC) Panel" if any("wbc" in r["name"].lower() or "hemoglobin" in r["name"].lower() for r in results) else "Comprehensive Metabolic & Chemistry Panel"
-
-    return [{
-        "panelName": panel_name,
-        "collectionDate": collection_date,
-        "specimen": "Whole Blood / Serum",
-        "orderingProvider": "VA Outpatient Medical Clinic",
-        "results": results,
-    }]
+    date = re.search(r"\b(?:collected|collection date|date collected)\s*:\s*(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4})", text, re.I)
+    def label(field):
+        match = re.search(rf"(?:^|\n){field}\s*:\s*([^\n|]+)", text, re.I)
+        return match[1].strip() if match else ""
+    return [{"panelName": label("Panel") or "Laboratory results", "collectionDate": date[1] if date else "",
+             "specimen": label("Specimen"), "orderingProvider": label("Ordering provider"), "results": results}]
 
 
 # LangChain Document Classifier Integration
@@ -1237,74 +1151,71 @@ def retry_ai_summaries_for_document(doc: dict, pages: dict[int, str]) -> dict:
     without re-splitting boundaries, altering page ranges, or overwriting staff_verified categories.
     """
     sections = [dict(s) for s in (doc.get("sections") or [])]
-    if not sections and pages:
-        sorted_p = sorted(pages.keys())
-        sections = [{
-            "sectionId": "sec-1",
-            "title": doc.get("title") or "Clinical Document",
-            "category": doc.get("category") or "other",
-            "startPage": sorted_p[0],
-            "endPage": sorted_p[-1],
-            "pageCount": len(sorted_p),
-            "pages": sorted_p,
-            "unreadable": False,
-        }]
-
-    doc_staff_verified = doc.get("classificationSource") == "staff_verified" or bool(doc.get("userReclassified"))
-    ai_source = "primary_llm"
-    updated = False
+    updates = []
     if not pages or suspicious_evidence([{"text": text} for text in pages.values()]):
         raise DocumentProcessingError("Document text requires staff review.")
 
-    for sec in sections:
+    processing = doc.get("processing") or {}
+    legacy = not sections
+    candidates = sections
+    if legacy and not doc.get("unreadablePageCount") and (doc.get("quality") or {}).get("claimantMatch") != "mismatch" and not doc.get("isDuplicate"):
+        candidates = [{**processing, "sectionId": None, "pages": sorted(pages), "startPage": min(pages),
+                       "endPage": max(pages), "classificationSource": doc.get("classificationSource")}]
+    for sec in candidates:
         if sec.get("unreadable") or sec.get("wrongPatient") or sec.get("isDuplicate"):
-            sec["classificationSource"] = sec.get("classificationSource") or "deterministic_fallback"
             continue
+        source = sec.get("summarySource") or sec.get("classificationSource")
+        if sec.get("summary") and (source != "deterministic_fallback" or (not sec.get("summarySource") and not sec["summary"].startswith("Form/Title:"))):
+            # Legacy fallback cards may have been retained after category verification.
+            if sec.get("summarySource") or not (doc.get("processing", {}).get("aiUnavailable") and sec["summary"].startswith("Form/Title:")):
+                continue
         sec_pages = sec.get("pages") or list(range(int(sec.get("startPage", 1)), int(sec.get("endPage", 1)) + 1))
         sec_sample = [{"page": p, "text": str(pages.get(p) or "")[:1800]} for p in sec_pages if pages.get(p)]
         if not sec_sample:
             continue
-        is_staff_verified = sec.get("classificationSource") == "staff_verified" or bool(sec.get("userReclassified")) or (len(sections) == 1 and doc_staff_verified)
         try:
             suggestion = azure_suggest(sec_sample)
-            updated = True
-            ai_source = _resolve_ai_classification_source()
-            sec["summary"] = suggestion.summary
-            sec["citationPages"] = suggestion.citation_pages or sec_pages
-            if is_staff_verified:
-                sec["classificationSource"] = "staff_verified"
-            else:
-                new_cat = suggestion.category
-                if new_cat == "va-request":
-                    new_cat = "examination-requests"
-                elif new_cat == "hospital":
-                    new_cat = "hospital-surgical"
-                sec["category"] = new_cat
-                sec["classificationSource"] = ai_source
-                sec["confidence"] = 96 if new_cat != "other" else 75
+            patch = {
+                "sectionId": sec["sectionId"], "previousSummary": sec.get("summary"),
+                "previousSource": sec.get("summarySource"), "pages": sec_pages,
+                "summary": suggestion.summary, "summarySource": _resolve_ai_classification_source(),
+                "citationPages": [p for p in suggestion.citation_pages if p in sec_pages] or sec_pages,
+            }
+            updates.append(patch)
+            sec.update({key: patch[key] for key in ("summary", "summarySource", "citationPages")})
         except DocumentProcessingError as exc:
             raise DocumentProcessingError("AI summary could not be refreshed.") from exc
 
-    if not updated:
-        raise DocumentProcessingError("No readable section is available for summary refresh.")
+    return {"sections": sections, "updates": updates, "previousSummary": (doc.get("processing") or {}).get("summary"),
+            "aiUnavailable": False, "retryable": False}
 
-    if len(sections) == 1:
-        overall_summary = sections[0].get("summary", doc.get("processing", {}).get("summary", ""))
-        overall_category = doc.get("category") if doc_staff_verified else sections[0].get("category", doc.get("category", "other"))
-    else:
-        overall_summary = f"Multi-section medical eFolder containing {len(sections)} logical reports across {len(pages) or doc.get('pageCount', 1)} pages."
-        overall_category = doc.get("category", "other")
 
-    final_source = "staff_verified" if doc_staff_verified else ai_source
-    return {
-        "sections": sections,
-        "summary": overall_summary,
-        "category": overall_category,
-        "classificationSource": final_source,
-        "provider": settings.intake_provider if settings.intake_provider != "local" else "ai",
-        "aiUnavailable": False,
-        "retryable": False,
-    }
+def merge_summary_refresh(doc: dict, result: dict) -> bool:
+    """Compare each proposed summary to its saved source and patch the latest record in place."""
+    current = {s["sectionId"]: s for s in doc.get("sections", [])}
+    changed = False
+    for patch in result["updates"]:
+        if patch["sectionId"] is None:
+            processing = doc["processing"]
+            if (not current and processing.get("summary") == patch["previousSummary"]
+                    and processing.get("summarySource") == patch["previousSource"] and not doc.get("unreadablePageCount")
+                    and (doc.get("quality") or {}).get("claimantMatch") != "mismatch" and not doc.get("isDuplicate")):
+                processing.update({key: patch[key] for key in ("summary", "summarySource", "citationPages")})
+                changed = True
+            continue
+        sec = current.get(patch["sectionId"])
+        if (not sec or sec.get("summary") != patch["previousSummary"] or sec.get("summarySource") != patch["previousSource"]
+                or sec.get("pages", list(range(sec["startPage"], sec["endPage"] + 1))) != patch["pages"]
+                or sec.get("wrongPatient") or sec.get("unreadable") or sec.get("isDuplicate")):
+            continue
+        sec.update({key: patch[key] for key in ("summary", "summarySource", "citationPages")})
+        changed = True
+    processing = doc["processing"]
+    if changed and len(current) == 1 and processing.get("summary") == result["previousSummary"]:
+        sec = next(iter(current.values()))
+        if not processing.get("summary") or processing["summary"] == result["updates"][0]["previousSummary"]:
+            processing.update(summary=sec["summary"], summarySource=sec["summarySource"])
+    return changed
 
 
 def run_langchain_classification(
@@ -1342,6 +1253,8 @@ class IntakeWorkflowState(TypedDict, total=False):
     pages: dict[int, str]
     ocr_applied: bool
     ocr_confidence: int
+    extraction_method: str
+    page_methods: dict[int, str]
     sections: list[dict]
     category: str
     summary: str
@@ -1382,14 +1295,17 @@ def node_identify_and_hash(state: IntakeWorkflowState) -> dict:
 def node_extract_and_ocr(state: IntakeWorkflowState) -> dict:
     filename = state["filename"]
     content = state["content"]
-    pages, ocr_applied, ocr_confidence = extract_pages_with_ocr(
+    meta = extract_pages_with_metadata(
         filename, content, fixture_ocr=bool(state.get("fixture_ocr")),
     )
+    pages = meta["pages"]
     unreadable = len(pages) - sum(bool(text) for text in pages.values())
     return {
         "pages": pages,
-        "ocr_applied": ocr_applied,
-        "ocr_confidence": ocr_confidence,
+        "ocr_applied": meta["ocr_applied"],
+        "ocr_confidence": meta["ocr_confidence"],
+        "extraction_method": meta["extraction_method"],
+        "page_methods": meta["page_methods"],
         "unreadable_pages": unreadable,
         "readable_pages": len(pages) - unreadable,
     }
@@ -1399,13 +1315,7 @@ def node_split_sections(state: IntakeWorkflowState) -> dict:
     pages = state.get("pages", {})
     filename = state.get("filename", "")
     expected_claimant = state.get("expected_claimant")
-    conservative_offline = bool(state.get("local_only")) or not external_provider_configured()
-    sections = detect_sections(
-        pages,
-        filename,
-        expected_claimant,
-        conservative_offline=conservative_offline,
-    )
+    sections = detect_sections(pages, filename, expected_claimant)
     return {"sections": sections}
 
 
@@ -1466,30 +1376,10 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
             sec["classificationSource"] = sec_source
 
             _, header_low_conf, admin_other = _classify_header_and_forms(sec_sample)
-            title_l = sec["title"].lower()
-            if "esr intake cover" in title_l or "esr" in title_l:
-                category = "examination-requests"
-                sec_low_conf = False
-            elif "discharge summary" in title_l:
-                category = "hospital-surgical"
-                sec_low_conf = False
-            elif "scanned clinic note" in title_l:
-                category = "va-medical-records"
-                sec_low_conf = False
-            else:
-                category = sec.get("category") or suggestion.category
-                if category == "va-request":
-                    category = "examination-requests"
-                elif category == "hospital":
-                    category = "hospital-surgical"
-                sec_low_conf = (
-                    (provider == "local" or ai_unavailable)
-                    and category == "other"
-                    and header_low_conf
-                    and not admin_other
-                )
-                if admin_other:
-                    admin_other_sections = True
+            category = {"va-request": "examination-requests", "hospital": "hospital-surgical"}.get(suggestion.category, suggestion.category)
+            sec_low_conf = sec_source == "deterministic_fallback" and category == "other" and header_low_conf and not admin_other
+            admin_other_sections |= admin_other
+            sec["summarySource"] = sec_source
 
             if sec_low_conf:
                 low_conf_sections = True
@@ -1544,15 +1434,8 @@ def node_classify_langchain(state: IntakeWorkflowState) -> dict:
     if overall_low_conf:
         reason_codes.append("LOW_CONFIDENCE_FALLBACK")
 
-    overall_source = (
-        "deterministic_fallback"
-        if (provider == "local" or ai_unavailable)
-        else (
-            "secondary_llm"
-            if any(s.get("classificationSource") == "secondary_llm" for s in sections)
-            else "primary_llm"
-        )
-    )
+    overall_source = next((s["classificationSource"] for s in sections if s["category"] == overall_category),
+                          "deterministic_fallback")
 
     return {
         "category": overall_category,
@@ -1578,7 +1461,7 @@ def node_extract_structured_lab(state: IntakeWorkflowState) -> dict:
 
     for sec in sections:
         sec_pages = sec.get("pages", [sec["startPage"]])
-        sec_text = " ".join(pages.get(p, "") for p in sec_pages)
+        sec_text = "\n".join(pages.get(p, "") for p in sec_pages)
         if sec.get("category") == "laboratory" or any(term in sec["title"].lower() or term in sec_text.lower() for term in ("laboratory", "lab report", "cbc", "metabolic panel", "hemoglobin")):
             panels = extract_structured_lab_data(sec_text, sec.get("category", "laboratory"), sec["title"])
             sec["extractedData"] = {"labPanels": panels}
@@ -1587,13 +1470,13 @@ def node_extract_structured_lab(state: IntakeWorkflowState) -> dict:
             sec["extractedData"] = {"labPanels": []}
 
     if not all_lab_panels and state.get("category") == "laboratory":
-        combined_text = " ".join(pages.values())
+        combined_text = "\n".join(pages.values())
         all_lab_panels = extract_structured_lab_data(combined_text, "laboratory", filename)
 
     updates: dict = {"lab_panels": all_lab_panels, "sections": sections}
-    if pages and (state.get("provider") == "local" or state.get("ai_unavailable")):
+    if pages and any(sec.get("classificationSource") == "deterministic_fallback" for sec in sections):
         for sec in sections:
-            if not sec.get("unreadable"):
+            if not sec.get("unreadable") and sec.get("classificationSource") == "deterministic_fallback":
                 sec_pages_map = {p: pages.get(p, "") for p in sec.get("pages", [])}
                 sec["summary"] = build_fallback_fact_card(
                     sec.get("title") or filename,
@@ -1637,16 +1520,23 @@ def node_validate_quality(state: IntakeWorkflowState) -> dict:
             seen_hashes[content_hash] = (sec["startPage"], sec["title"])
 
         # Claimant match check
-        claimant_match = check_claimant_match([{"page": sec["startPage"], "text": sec_text}], expected_claimant)
+        claimant_match = "mismatch" if any(check_claimant_match([{"text": pages[p]}], expected_claimant) == "mismatch" for p in sec_pages) else "aligned"
         wrong_patient = claimant_match == "mismatch"
 
         # Readability & OCR
-        is_unreadable = sec.get("unreadable", False) or len(sec_text) < 10
-        if is_unreadable:
-            total_unreadable += len(sec_pages)
-        readability = 0 if is_unreadable else 100
-        ocr_applied = "scanned" in sec["title"].lower() or "ocr" in sec_text.lower() or (len(sections) == 1 and state.get("ocr_applied", False))
-        ocr_conf = 95 if ocr_applied and readability > 0 else 0 if readability == 0 else 100
+        unreadable = sum(not pages.get(p, "").strip() for p in sec_pages)
+        if sec.get("unreadable") and not unreadable:
+            unreadable = len(sec_pages)
+        total_unreadable += unreadable
+        is_unreadable = unreadable > 0
+        readability = round(100 * (len(sec_pages) - unreadable) / len(sec_pages))
+        methods = {p: state.get("page_methods", {}).get(p, "native") for p in sec_pages}
+        sec["pageMethods"] = methods
+        sec["extractionMethod"] = "hybrid" if len(set(methods.values())) > 1 else next(iter(methods.values()))
+        sec["contentHash"] = hashlib.sha256("\f".join(pages[p].strip() for p in sec_pages).encode()).hexdigest() if sec_text else None
+        ocr_applied = "ocr" in methods.values()
+        state_conf = int(state.get("ocr_confidence", 95))
+        ocr_conf = (state_conf if state.get("ocr_applied") and state_conf > 0 else 95) if (ocr_applied and readability > 0) else 0 if readability == 0 else 100
 
         # Action Required & Issues
         issues = []
@@ -1654,9 +1544,9 @@ def node_validate_quality(state: IntakeWorkflowState) -> dict:
             issues.append(f"Possible duplicate of {dup_of}")
         if wrong_patient:
             issues.append("Claimant mismatch: identifies different patient in text")
-        if readability == 0:
+        if is_unreadable:
             issues.append("OCR_TEXT_EMPTY: Unreadable scanned content (no readable text extracted)")
-        elif sec.get("lowConfidenceFallback"):
+        if sec.get("lowConfidenceFallback"):
             issues.append("LOW_CONFIDENCE_FALLBACK: Header/form rules could not determine category; staff review required")
         elif sec.get("confidence", 100) < 50 and is_unreadable:
             issues.append("Unreadable scanned content: staff verification required")
@@ -1696,8 +1586,9 @@ def node_validate_quality(state: IntakeWorkflowState) -> dict:
         "readablePages": readable_pages,
         "totalExpectedPages": len(pages),
         "claimantMatch": overall_claimant_match,
-        "ocrApplied": any(s.get("ocrApplied") for s in sections),
-        "ocrConfidence": min((s.get("ocrConfidence", 100) for s in sections), default=100),
+        "ocrApplied": any(s.get("ocrApplied") for s in sections) or bool(state.get("ocr_applied")),
+        "ocrConfidence": min((s.get("ocrConfidence", 100) for s in sections), default=int(state.get("ocr_confidence", 100))),
+        "extractionMethod": state.get("extraction_method", "native"),
         "reasonCodes": reason_codes,
     }
 
@@ -1751,12 +1642,21 @@ def process_document(
     final_state = invoke_private(intake_workflow_graph, initial_state, graph_state=IntakeWorkflowState)
 
     pages = final_state.get("pages", {})
-    all_pages = [{"page": p, "text": txt[:6000]} for p, txt in sorted(pages.items()) if txt]
+    extraction_method = final_state.get("extraction_method", "native")
+    page_methods = final_state.get("page_methods") or {}
+    all_pages = [
+        {"page": p, "text": txt[:6000], "extractionMethod": page_methods.get(p, extraction_method)}
+        for p, txt in sorted(pages.items())
+    ]
+    excerpts = [
+        {**ex, "extractionMethod": page_methods.get(ex.get("page"), extraction_method)}
+        for ex in (final_state.get("excerpts") or [])
+    ]
     ret = {
         "pageCount": len(pages),
         "unreadablePages": final_state.get("unreadable_pages", 0),
         "readablePages": final_state.get("readable_pages", 0),
-        "excerpts": final_state.get("excerpts", []),
+        "excerpts": excerpts,
         "allPages": all_pages,
         "category": final_state.get("category", "other"),
         "summary": final_state.get("summary", ""),
@@ -1769,6 +1669,9 @@ def process_document(
         "reasonCodes": final_state.get("reason_codes", []),
         "lowConfidenceFallback": bool(final_state.get("low_confidence_fallback")),
         "classificationSource": final_state.get("classification_source", "deterministic_fallback"),
+        "extractionMethod": extraction_method,
+        "ocrApplied": bool(final_state.get("ocr_applied")),
+        "ocrConfidence": int(final_state.get("ocr_confidence", 100)),
     }
     if final_state.get("ai_unavailable"):
         ret["aiUnavailable"] = True

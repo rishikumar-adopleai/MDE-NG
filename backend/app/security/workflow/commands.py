@@ -148,7 +148,7 @@ class RootCause(Intent):
 # The minimum arity preserves optional arguments and JSON nulls sent by existing clients.
 SCHEMAS = {
     "recordIntakeReceipt": (1, Id, Note | None),
-    "reviewIntakeException": (3, Id, Literal["resolved", "escalated", "excluded"], Note),
+    "reviewIntakeException": (3, Id, Literal["resolved", "escalated", "excluded", "identity-verified"], Note),
     "completeDocumentProcessing": (1, Id),
     "validateIntake": (1, Id),
     "updateDocumentCategory": (2, Id, Label, Id | None),

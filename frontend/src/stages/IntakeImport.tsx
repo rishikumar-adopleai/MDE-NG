@@ -65,6 +65,7 @@ function PackageReview({ group, esrId, scenario, attested, locked, setLocked, on
       <button type="button" className="intake-secondary" disabled={locked} onClick={() => onReceived(created)}>Open created case</button></> : <>
       {!scenario && <details className="intake-selection"><summary>{group.files.length} {group.files.length === 1 ? 'file' : 'files'} selected</summary>
         <ul>{group.files.map((file, index) => <li key={index}><FileText size={15} />{file.name}</li>)}</ul></details>}
+      {Boolean(group.emptyTextFiles?.length) && <p role="status">Empty text files excluded: {group.emptyTextFiles?.join(', ')}.</p>}
       {group.skipped > 0 && <p>{group.skipped} unsupported file(s) skipped.</p>}
       {inspection && <>
         <div className="intake-review-facts"><div><span>Request reference</span><strong>{inspection.esrReference || 'Not provided'}</strong></div><div><span>Service branch</span><strong>{inspection.serviceBranch || 'Not provided'}</strong></div><div><span>Files inspected</span><strong>{inspection.fileCount ?? 'Not reported'}</strong></div></div>

@@ -52,7 +52,7 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     proxy,
-    host: "0.0.0.0",
+    host: "127.0.0.1",
     allowedHosts: ["mdeng-ai.adople.in", "terminal.local"],
   },
   server: {
@@ -60,7 +60,7 @@ export default defineConfig({
     strictPort: true,
     proxy,
     headers: developmentHeaders,
-    host: "0.0.0.0",
+    host: "127.0.0.1",
     allowedHosts: ["mdeng-ai.adople.in", "terminal.local"],
     warmup: {
       clientFiles: ["./src/main.tsx"],

@@ -1,18 +1,22 @@
-export const extensions = ['.pdf', '.xml', '.txt', '.png', '.jpg', '.jpeg', '.tiff', '.bmp', '.tif', '.zip'];
+export const extensions = ['.pdf', '.xml', '.txt', '.md', '.json', '.png', '.jpg', '.jpeg', '.tiff', '.bmp', '.webp', '.tif', '.zip'];
 
 export interface IntakePackage {
   label: string;
   files: File[];
   skipped: number;
+  emptyTextFiles?: string[];
   problem?: string;
 }
 
 export function claimantPackage(label: string, selection: File[]): IntakePackage {
-  const files = selection.filter(file => extensions.some(ext => file.name.toLowerCase().endsWith(ext)));
+  const supported = selection.filter(file => extensions.some(ext => file.name.toLowerCase().endsWith(ext)));
+  const emptyTextFiles = supported.filter(file => file.size === 0 && /\.txt$/i.test(file.name));
+  const files = supported.filter(file => !emptyTextFiles.includes(file));
   const problem = !files.length ? 'No supported documents found.'
+    : files.some(file => /\.(md|json)$/i.test(file.name) && file.size > 4 * 1024 ** 2) ? 'Markdown and JSON files may be up to 4 MiB each.'
     : new Set(files.map(file => file.name)).size !== files.length ? 'Two documents in this claimant’s package have the same filename. Rename one before importing.'
     : files.filter(file => file.name.toLowerCase().endsWith('.xml')).length > 1 ? 'More than one request XML found. Separate the claimant requests before uploading.' : undefined;
-  return { label, files, skipped: selection.length - files.length, problem };
+  return { label, files, skipped: selection.length - supported.length, emptyTextFiles: emptyTextFiles.map(file => file.name), problem };
 }
 
 export function selectedPackages(files: File[]): IntakePackage[] {

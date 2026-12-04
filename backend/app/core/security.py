@@ -39,6 +39,7 @@ def cookie_security(request: Request) -> bytes:
             request,
             settings.csrf_signing_key,
             settings.auth_allow_ephemeral_csrf,
+            settings.auth_allow_dev_docker_http and settings.app_env == "dev",
         )
     return request.state.csrf_key
 

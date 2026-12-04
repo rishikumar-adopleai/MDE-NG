@@ -6,11 +6,10 @@ from app.security.documents.budget import document_budget, remaining_seconds
 
 from app.security.documents.policy import (
     CLINICAL_EXTENSIONS,
-    MAX_ARCHIVE_BYTES,
-    MAX_BATCH_BYTES,
+    intake_file_limit,
+    INTAKE_BATCH_BYTES,
     MAX_FILE_BYTES,
     MAX_MEMBERS,
-    MAX_XML_BYTES,
     archive_documents,
     canonical_name,
     reject,
@@ -34,7 +33,7 @@ def clinical_upload(file: UploadFile) -> InspectedDocument:
     )
 
 
-@document_budget()
+@document_budget(intake=True)
 def intake_uploads(
     file: UploadFile | None, files: list[UploadFile] | None, *, synthetic: bool,
 ) -> list[InspectedDocument]:
@@ -54,25 +53,25 @@ def intake_uploads(
             reject("document_name_collision", "Source file names must be unique within an upload.")
         raw_names.add(key)
         extension = PurePosixPath(name).suffix.lower()
-        cap = {".zip": MAX_ARCHIVE_BYTES, ".xml": MAX_XML_BYTES}.get(extension, MAX_FILE_BYTES)
-        contents = _read(upload, min(cap, MAX_BATCH_BYTES - received))
+        cap = intake_file_limit(extension)
+        contents = _read(upload, min(cap, INTAKE_BATCH_BYTES - received))
         received += len(contents)
         if extension == ".zip":
-            validate_document(name, contents, upload.content_type, allowed=frozenset({".zip"}))
-            members = [(member_name, data, None) for member_name, data in archive_documents(contents)]
+            validate_document(name, contents, upload.content_type, intake=True, allowed=frozenset({".zip"}))
+            members = [(member_name, data, None) for member_name, data in archive_documents(contents, intake=True)]
             inspect_original(name, contents, upload.content_type, synthetic=synthetic,
-                             allowed=frozenset({".zip"}))
+                             intake=True, allowed=frozenset({".zip"}))
         else:
             members = [(name, contents, upload.content_type)]
         for member_name, data, mime in members:
             remaining_seconds(60)
             expanded += len(data)
-            if expanded > MAX_BATCH_BYTES or len(inspected) >= MAX_MEMBERS:
+            if expanded > INTAKE_BATCH_BYTES or len(inspected) >= MAX_MEMBERS:
                 reject("document_batch_size", "The upload exceeds the document batch limit.", 413)
             identity = canonical_name(member_name)
             if identity in evidence_names:
                 reject("document_name_collision", "Source file names must be unique within an upload.")
             evidence_names.add(identity)
-            inspected.append(inspect_original(member_name, data, mime, synthetic=synthetic))
+            inspected.append(inspect_original(member_name, data, mime, synthetic=synthetic, intake=True))
     remaining_seconds(60)
     return inspected

@@ -77,7 +77,7 @@ function SourceRow({ document, parent, categories, onRetry, onReclassify, busy, 
   const quality = source?.quality;
   const sections = isLogical ? undefined : source?.sections;
   const filename = isLogical ? document.parentFileName : document.sourceReference;
-  const formatRaw = Array.from(filename.matchAll(/\.(pdf|xml|txt|png|jpe?g|tiff?|bmp|zip)(?=$|[\s(·])/gi)).at(-1)?.[1].toUpperCase() ?? 'FILE';
+  const formatRaw = Array.from(filename.matchAll(/\.(pdf|xml|txt|png|jpe?g|tiff?|bmp|webp|zip)(?=$|[\s(·])/gi)).at(-1)?.[1].toUpperCase() ?? 'FILE';
   const category = document.category === 'hospital' ? 'va-medical-records' : document.category;
   const categoryLabel = categories.find(item => item.key === category)?.label ?? formatCategory(category);
   const ocrApplied = isLogical ? document.ocrApplied : quality?.ocrApplied;
@@ -155,6 +155,8 @@ function SourceRow({ document, parent, categories, onRetry, onReclassify, busy, 
             {!categories.some(item => item.key === category) && <option value={category}>{categoryLabel}</option>}
             {categories.map(item => <option key={item.key} value={item.key}>{item.label}</option>)}
           </select></label>}
+        {isLogical && document.lowConfidenceFallback && onReclassify &&
+          <button type="button" className="intake-text-action" disabled={busy || pending} onClick={() => onReclassify(category)}>Confirm current category</button>}
         {result?.error && <p className="intake-source-error">{formatWorkspaceCopy(result.error)}</p>}
         {document.extractedData?.labPanels && document.extractedData.labPanels.length > 0 && (
           <details className="evidence-disclosure"><summary><ChevronRight size={15} aria-hidden="true" /><HeadingText>Laboratory results</HeadingText> ({document.extractedData.labPanels.length} {document.extractedData.labPanels.length === 1 ? 'panel' : 'panels'})</summary>
@@ -163,7 +165,7 @@ function SourceRow({ document, parent, categories, onRetry, onReclassify, busy, 
               <div key={idx} className="intake-lab-panel">
                 <div className="intake-lab-panel-title">
                   <span>{panel.panelName}</span>
-                  <small>{panel.specimen && `${panel.specimen} · `}Collected: {panel.collectionDate || 'On file'}</small>
+                  <small>{panel.specimen && `${panel.specimen} · `}Collected: {panel.collectionDate || 'Unknown'}</small>
                 </div>
                 <table className="intake-lab-table">
                   <thead>
@@ -177,14 +179,14 @@ function SourceRow({ document, parent, categories, onRetry, onReclassify, busy, 
                   </thead>
                   <tbody>
                     {panel.results.map((r, rIdx) => (
-                      <tr key={rIdx} className={r.flag !== 'normal' ? 'is-abnormal' : ''}>
+                      <tr key={rIdx} className={['critical', 'abnormal', 'high', 'low'].includes(r.flag) ? 'is-abnormal' : ''}>
                         <td><b>{r.name}</b></td>
                         <td><b>{r.value}</b></td>
                         <td>{r.units}</td>
                         <td>{r.referenceRange}</td>
                         <td>
                           <span className={`intake-lab-flag ${r.flag}`}>
-                            {r.flag === 'critical' ? 'Critical' : r.flag === 'abnormal' ? 'Abnormal' : 'Normal'}
+                            {formatStatus(r.flag || 'unknown')}
                           </span>
                         </td>
                       </tr>
@@ -417,7 +419,7 @@ export function IntakePage(props: IntakeProps) {
               <div>
                 <h3><HeadingText>Evidence library</HeadingText></h3>
                 <p>
-                  {medicalItems.length} {medicalItems.length === 1 ? 'report' : 'reports'} · {medicalItems.reduce((sum, item) => sum + item.pageCount, 0)} pages
+                  {organizer?.totalPhysicalFiles ?? activeDocuments.length} physical files · {organizer?.totalLogicalDocs ?? '—'} logical documents · {organizer?.uniqueLogicalDocs ?? '—'} unique logical documents · {organizer?.originalPdfPages ?? '—'} original PDF pages
                   {view.unreadablePages > 0 && ` · ${view.unreadablePages} unreadable pages`}
                 </p>
               </div>
@@ -499,7 +501,7 @@ export function IntakePage(props: IntakeProps) {
                   {issue.sourceReference && <small>{issue.sourceReference}</small>}
                 </>}
                 {issue.resolution && <p className="intake-disposition">{issue.resolution}</p>}
-                {['open', 'escalated'].includes(issue.status) && <>
+                {(['open', 'escalated'].includes(issue.status) || issue.outstandingHold) && <>
                   <label className="intake-field"><span>Review note</span><textarea rows={2} value={note} aria-label={`Review note for ${issue.title}`}
                     onChange={event => setReviewNotes(notes => ({ ...notes, [issue.id]: event.target.value }))} /></label>
                   <div className="intake-issue-actions">
@@ -520,7 +522,9 @@ export function IntakePage(props: IntakeProps) {
                         <Trash2 size={16} /> {confirmedDuplicate ? 'Exclude duplicate copy' : 'Exclude source file'}
                       </button>
                     )}
-                    {!confirmedDuplicate && <button type="button" className="intake-secondary" disabled={isSaving}
+                    {issue.protectedReasons?.includes('CLAIMANT_MISMATCH') && <button type="button" className="intake-secondary" disabled={isSaving || !note.trim()}
+                      onClick={() => { void run(selected.id, reviewIntakeException(issue.id, 'identity-verified', note.trim())); }}>Verify claimant identity</button>}
+                    {!confirmedDuplicate && !issue.protectedReasons?.length && <button type="button" className="intake-secondary" disabled={isSaving}
                       onClick={() => {
                         const resolveNote = note.trim() || 'Staff verified and approved document to keep.';
                         void run(selected.id, reviewIntakeException(issue.id, 'resolved', resolveNote));

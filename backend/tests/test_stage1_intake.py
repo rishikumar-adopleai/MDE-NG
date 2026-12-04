@@ -116,6 +116,151 @@ class Stage1GroundTruth(unittest.TestCase):
   self.assertEqual(retried["sections"][0]["category"],"va-medical-records")
   self.assertEqual(retried["sections"][0]["classificationSource"],"staff_verified")
   self.assertEqual(retried["sections"][0]["summary"],"AI-generated clinical summary for section.")
-  # Non-verified section updated to secondary_llm
-  self.assertEqual(retried["sections"][1]["classificationSource"],"secondary_llm")
+  self.assertEqual(retried["sections"][1]["classificationSource"],"deterministic_fallback")
+  self.assertEqual(retried["sections"][1]["category"],offline["sections"][1]["category"])
+  self.assertEqual(retried["sections"][1]["summarySource"],"secondary_llm")
   self.assertFalse(retried["aiUnavailable"])
+
+
+def test_supporting_evidence_never_creates_an_order():
+    from app.api.intake import extract_metadata_from_extracted_files
+    from app.agents.intake.parser import parse_exam_request
+    from fastapi import HTTPException
+    import pytest
+
+    evidence = b"Requested examinations: Orthopedic examination\nContention 1: Hearing examination"
+    assert extract_metadata_from_extracted_files([("attachment.txt", evidence)])["contentions"] == []
+    with pytest.raises(HTTPException):
+        parse_exam_request(b"<ExamSchedulingRequest><ClinicalNote/></ExamSchedulingRequest>")
+
+
+def test_duplicate_lookup_requires_the_target_case_and_grant():
+    from hashlib import sha256
+    from app.api.intake import matching_case_document
+
+    evidence = [("upload.txt", b"same contents")]
+    doc = {"id": "original", "esrId": "first", "sourceHash": sha256(evidence[0][1]).hexdigest()}
+    state = {"esrsById": {"first": {"evidenceDocumentIds": ["original"]}, "second": {"evidenceDocumentIds": []}},
+             "evidenceDocumentsById": {"original": doc}}
+    assert matching_case_document(state, {"second"}, "first", evidence) is None
+    assert matching_case_document(state, {"first", "second"}, "second", evidence) is None
+    assert matching_case_document(state, {"first"}, "first", evidence) == doc
+
+
+def test_lab_results_require_evidence_and_preserve_flags():
+    from app.services.intake_processing import build_fallback_fact_card, extract_structured_lab_data
+
+    assert extract_structured_lab_data("Laboratory report. No values supplied.", "laboratory", "") == []
+    text = "Laboratory report\nHemoglobin 11.2 g/dL 13.5 - 17.5\nWBC 6.8"
+    panel, = extract_structured_lab_data(text, "laboratory", "")
+    assert not any(panel[k] for k in ("collectionDate", "orderingProvider", "specimen"))
+    rows = {r["name"]: r for r in panel["results"]}
+    assert rows["Hemoglobin (Hgb)"]["flag"] == "low"
+    assert rows["White Blood Cell Count (WBC)"]["flag"] == "unknown"
+    assert "11.2 (low)" in build_fallback_fact_card("Laboratory report", {1: text}, [panel], [1])
+
+
+def test_per_segment_continuity_and_counts():
+    from app.services.intake_processing import detect_sections
+    from app.services.intake_view import inventory_counts
+
+    pages = {1: "Separation Health Assessment\nPage 1 of 2", 2: "Section II history\nOMB 1234\nPage 2 of 2",
+             3: "VA Form 21-526EZ\nApplication for disability compensation\nPage 1 of 2",
+             4: "Section III\nRespondent burden\nVA Form 21-526EZ\nPage 2 of 2"}
+    sections = detect_sections(pages, "unrelated-name.pdf")
+    assert [(s["startPage"], s["endPage"]) for s in sections] == [(1, 2), (3, 4)]
+    assert sections[0]["title"] == "Separation Health Assessment"
+    assert sections[1]["title"] == "VA Form 21-526EZ"
+    assert sections == detect_sections(pages, "unrelated-name.pdf", conservative_offline=True)
+    doc = {"id": "a", "sourceReference": "combined.pdf", "pageCount": len(pages), "sections": sections, "sourceHash": "same"}
+    copy = {**doc, "id": "b", "sections": [], "isDuplicate": True}
+    order = {"id": "order", "sourceReference": "order.xml", "pageCount": 1}
+    inventory = inventory_counts([doc, copy, order, {**doc, "id": "excluded", "isExcluded": True}])
+    assert inventory == {"totalPhysicalFiles": 3, "totalLogicalDocs": 5, "uniqueLogicalDocs": 3, "originalPdfPages": 8}
+
+
+def test_quarantine_survives_generic_resolution_escalation_and_category_changes():
+    import pytest
+    from fastapi import HTTPException
+    from app.services.intake_store import add_case, apply_intake_command, refresh_intake_work
+    from app.services.intake_view import with_intake_views
+
+    now = "2026-01-01T00:00:00Z"
+    state = {k: {} for k in ("esrsById", "veteransById", "facilitiesById", "contentionsById", "evidenceDocumentsById",
+                              "intakeExceptionsById", "workItemsById", "activitiesById")}
+    state["revision"] = 1
+    esr = add_case(state, "Case holder", [], "reviewer", now)
+    doc = {"id": "doc-1", "version": 1, "esrId": esr["id"], "sourceReference": "upload.pdf", "title": "Attachment",
+           "category": "other", "classificationStatus": "needs-human-review", "pageCount": 2, "classifiedPageCount": 1,
+           "unreadablePageCount": 1, "quality": {"claimantMatch": "mismatch"}, "processing": {"lowConfidenceFallback": True},
+           "sections": [{"sectionId": "sec-1", "startPage": 1, "category": "other", "lowConfidenceFallback": True, "wrongPatient": True}]}
+    esr["evidenceDocumentIds"] = [doc["id"]]
+    state["evidenceDocumentsById"][doc["id"]] = doc
+    reasons = ("OCR_TEXT_EMPTY", "CLAIMANT_MISMATCH", "LOW_CONFIDENCE_FALLBACK")
+    for reason in reasons:
+        state["intakeExceptionsById"][reason] = {"id": reason, "version": 1, "esrId": esr["id"], "documentId": doc["id"],
+                "status": "open", "reasonCode": reason, "sectionId": "sec-1", "kind": "metadata-incomplete", "title": reason}
+    refresh_intake_work(state, esr["id"], now)
+    def action(name, *args):
+        return apply_intake_command(state, name, list(args), "reviewer")
+    for reason in reasons:
+        with pytest.raises(HTTPException):
+            action("reviewIntakeException", reason, "resolved", "Generic note")
+        action("reviewIntakeException", reason, "escalated", "Review requested")
+    with patch("app.services.triage.invalidate_stale_triage_plans"), patch("app.services.qa_rules.invalidate_stale_qa_reviews"):
+        action("updateDocumentCategory", doc["id"], "other")
+        assert doc["classificationSource"] == "staff_verified"
+        issues = state["intakeExceptionsById"]
+        assert issues["LOW_CONFIDENCE_FALLBACK"]["status"] == "resolved"
+        assert all(issues[k]["status"] == "escalated" for k in reasons[:2])
+        action("reviewIntakeException", "CLAIMANT_MISMATCH", "identity-verified", "Checked identifiers on the signed original")
+        assert doc["identityVerification"]["actor"] == "reviewer"
+        assert doc["quality"]["claimantMatch"] == "aligned"
+        assert issues["OCR_TEXT_EMPTY"]["status"] == "escalated"
+        assert not with_intake_views(state)["intake"]["viewsByEsrId"][esr["id"]]["canValidate"]
+        with pytest.raises(HTTPException):
+            action("validateIntake", esr["id"])
+        action("reviewIntakeException", "OCR_TEXT_EMPTY", "excluded", "Replaced unreadable source")
+        assert doc["isExcluded"] and doc["id"] not in esr["evidenceDocumentIds"]
+
+
+def test_retry_skips_existing_summary_and_preserves_concurrent_staff_edit():
+    from app.services.intake_processing import ReviewSuggestion, merge_summary_refresh, retry_ai_summaries_for_document
+
+    sections = [{"sectionId": str(i), "startPage": i, "endPage": i, "pages": [i], "category": "other",
+                 "summary": "existing", "summarySource": source} for i, source in enumerate(
+                     ["primary_llm", "deterministic_fallback", "deterministic_fallback"], 1)]
+    doc = {"sections": sections, "processing": {"summary": "overall"}}
+    with patch("app.services.intake_processing.azure_suggest", return_value=ReviewSuggestion(
+            category="laboratory", summary="updated", citation_pages=[2])) as model:
+        result = retry_ai_summaries_for_document(doc, {i: "Evidence excerpt" for i in range(1, 4)})
+    assert model.call_count == 2
+    sections[1]["summary"] = "edited during retry"
+    sections[2].update(classificationSource="staff_verified", category="imaging")
+    assert merge_summary_refresh(doc, result)
+    assert [s["summary"] for s in sections] == ["existing", "edited during retry", "updated"]
+    assert sections[2]["category"] == "imaging" and sections[2]["classificationSource"] == "staff_verified"
+
+def test_model_category_wins_over_header_and_provenance_follows_selection():
+    from app.services.intake_processing import ReviewSuggestion, node_classify_langchain
+
+    result = ReviewSuggestion(category="medical-opinions", summary="A medical opinion is present.", citation_pages=[1])
+    for source in ("primary_llm", "secondary_llm"):
+        with patch("app.services.intake_processing.run_langchain_classification", return_value=(result, "ai", False)), patch(
+                "app.services.intake_processing._resolve_ai_classification_source", return_value=source):
+            classified = node_classify_langchain({"pages": {1: "Laboratory report\\nReview of historical results"},
+                "sections": [{"sectionId": "sec-1", "startPage": 1, "endPage": 1, "title": "Laboratory report",
+                              "category": "laboratory", "pages": [1]}]})
+        assert classified["category"] == "medical-opinions"
+        assert classified["sections"][0]["classificationSource"] == source
+        assert classified["classification_source"] == source
+
+def test_legacy_retry_fills_missing_parent_summary_without_creating_sections():
+    from app.services.intake_processing import ReviewSuggestion, merge_summary_refresh, retry_ai_summaries_for_document
+    doc = {"category": "other", "classificationSource": "staff_verified", "processing": {}}
+    with patch("app.services.intake_processing.azure_suggest", return_value=ReviewSuggestion(
+            category="laboratory", summary="Updated review", citation_pages=[1])):
+        result = retry_ai_summaries_for_document(doc, {1: "Existing source"})
+    assert merge_summary_refresh(doc, result)
+    assert doc["processing"]["summary"] == "Updated review"
+    assert doc["category"] == "other" and "sections" not in doc
