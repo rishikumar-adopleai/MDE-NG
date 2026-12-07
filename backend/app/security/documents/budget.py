@@ -17,12 +17,18 @@ def remaining_seconds(cap: float) -> float:
     return remaining
 
 
+def compute_ocr_timeout_seconds(ocr_pages: int) -> float:
+    """Scale OCR timeout dynamically from page count (15s base + 3.5s/page, bounded to 300s)."""
+    return min(300.0, max(15.0, 15.0 + max(0, int(ocr_pages)) * 3.5))
+
+
 @contextmanager
-def document_budget(*, intake: bool = False):
+def document_budget(*, intake: bool = False, max_seconds: float | None = None):
     if _deadline.get() is not None:
         yield
         return
-    token = _deadline.set(monotonic() + (100 if intake else 60))
+    limit = float(max_seconds) if max_seconds is not None else (100.0 if intake else 60.0)
+    token = _deadline.set(monotonic() + limit)
     try:
         yield
     finally:

@@ -197,7 +197,11 @@ def queue_document(db: Session, state: dict, esr: dict, filename: str, content: 
         "isDuplicate": is_duplicate,
         "duplicateOf": existing_title if is_duplicate else None,
         "contentionIds": list(esr["contentionIds"]),
-        "processing": {"provider": settings.intake_provider, "status": "completed" if is_duplicate else "queued"},
+        "processing": {
+            "provider": settings.intake_provider,
+            "status": "completed" if is_duplicate else "queued",
+            "ocrPending": False if is_duplicate else filename.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp")),
+        },
     }
     if db is not None:
         if inspection is None:
