@@ -1,0 +1,12 @@
+services:
+  api:
+    environment:
+      DATABASE_URL: sqlite:////srv/backend/sqlite/mde-ng-dev.sqlite3
+      AUTH_DATABASE_PATH: /srv/backend/sqlite/mde-ng-accounts.sqlite3
+    volumes:
+      - local_sqlite:/srv/backend/sqlite
+
+volumes:
+  local_sqlite:
+    name: mde_ng_db_data
+    external: true

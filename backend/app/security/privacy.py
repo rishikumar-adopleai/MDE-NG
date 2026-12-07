@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from enum import StrEnum
+from functools import lru_cache
 from re import compile as pattern
 from unicodedata import normalize
 
@@ -80,16 +81,29 @@ def classify_field(name: str) -> DataClass:
 
 
 def redact_text(value: str, *, contacts: bool = True) -> str:
-    value = _FORMATTED.sub(lambda match: normalize("NFKC", match.group()), value)
-    value = _CONTROL.sub("", value)
+    if not value.isascii():
+        value = _FORMATTED.sub(lambda match: normalize("NFKC", match.group()), value)
+    if not value.isprintable():
+        value = _CONTROL.sub("", value)
     value = _SSN.sub("[SSN redacted]", value)
-    value = _LABELED_SSN.sub(r"\1 [redacted]", value)
-    value = _DOB.sub(r"\1 [redacted]", value)
-    value = _SECRET.sub(r"\1 [redacted]", value)
-    value = _DSN.sub("[connection string redacted]", value)
-    value = _JWT.sub("[token redacted]", value)
+    # Only skip scans when a required part of the existing pattern is absent.
+    # Keep Unicode case-insensitive label matching in the original regexes.
+    lowered = value.lower() if value.isascii() else None
+    if lowered is None or "ssn" in lowered or "social security" in lowered:
+        value = _LABELED_SSN.sub(r"\1 [redacted]", value)
+    if ("/" in value or "-" in value) and (
+        lowered is None or "dob" in lowered or "birth" in lowered
+    ):
+        value = _DOB.sub(r"\1 [redacted]", value)
+    if ":" in value or "=" in value:
+        value = _SECRET.sub(r"\1 [redacted]", value)
+    if "://" in value:
+        value = _DSN.sub("[connection string redacted]", value)
+    if "eyJ" in value:
+        value = _JWT.sub("[token redacted]", value)
     if contacts:
-        value = _EMAIL.sub("[email redacted]", value)
+        if "@" in value:
+            value = _EMAIL.sub("[email redacted]", value)
         value = _PHONE.sub("[phone redacted]", value)
     return value
 
@@ -123,14 +137,23 @@ class PrivateJSONResponse(JSONResponse):
 
 
 def _response_values(value):
-    if isinstance(value, dict):
-        return {
-            key: _response_values(item)
-            for key, item in value.items()
-            if field_key(key) not in RESTRICTED | ADDRESS
-        }
-    if isinstance(value, list):
-        return [_response_values(item) for item in value]
-    if isinstance(value, str):
-        return redact_text(value, contacts=False)
-    return value
+    omitted = RESTRICTED | ADDRESS
+
+    @lru_cache(maxsize=1024)
+    def include_key(key: str) -> bool:
+        return field_key(key) not in omitted
+
+    @lru_cache(maxsize=4096)
+    def redact_repeated_text(text: str) -> str:
+        return redact_text(text, contacts=False)
+
+    def visit(item):
+        if isinstance(item, dict):
+            return {key: visit(child) for key, child in item.items() if include_key(key)}
+        if isinstance(item, list):
+            return [visit(child) for child in item]
+        if isinstance(item, str):
+            return redact_repeated_text(item)
+        return item
+
+    return visit(value)

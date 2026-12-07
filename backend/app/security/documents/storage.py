@@ -9,6 +9,7 @@ from app.core.config import settings
 from app.models import CaseOrganization, DocumentOriginal, OutboxJob
 from app.security.documents.policy import (
     MAX_FILE_BYTES,
+    intake_file_limit,
     POLICY_VERSION,
     decode_upload_base64,
     reject,
@@ -25,12 +26,13 @@ class InspectedDocument:
     extension: str
     scan: ScanResult
     synthetic_only: bool = False
+    intake: bool = False
 
 
 def inspect_original(filename, content, declared=None, *, synthetic, **policy) -> InspectedDocument:
     filename = safe_filename(filename)
     extension, result = inspect_document(filename, content, declared, synthetic=synthetic, **policy)
-    return InspectedDocument(filename, content, extension, result, synthetic_only=synthetic)
+    return InspectedDocument(filename, content, extension, result, synthetic_only=synthetic, intake=policy.get("intake", False))
 
 
 def store_original(
@@ -41,15 +43,16 @@ def store_original(
     if org is None:
         reject("document_case_scope", "Document case authorization is unavailable.", 409)
     digest = sha256(document.content).hexdigest()
+    version = POLICY_VERSION + "-intake" if document.intake else POLICY_VERSION
     db.add(DocumentOriginal(
         document_id=document_id, esr_id=esr_id, organization_id=org.organization_id,
         uploaded_by=actor, display_filename=document.filename, file_format=document.extension,
         size=len(document.content), sha256=digest, scan_status=document.scan.status,
         scanner_engine=document.scan.engine, scanner_signatures=document.scan.signatures,
-        policy_version=POLICY_VERSION, content=document.content,
+        policy_version=version, content=document.content,
     ))
     return {
-        "status": document.scan.status, "policyVersion": POLICY_VERSION, "originalId": document_id,
+        "status": document.scan.status, "policyVersion": version, "originalId": document_id,
         "syntheticOnly": document.synthetic_only,
         **({"resourceId": resource_id} if resource_id else {}),
         **({"previousOriginalId": previous_id} if previous_id else {}),
@@ -82,11 +85,14 @@ def verified_original(
     if disclosure and doc is not None and (doc.get("security") or {}).get("syntheticOnly"):
         reject("document_unapproved", "Test evidence remains local to this workspace.", 409)
     if require_approval and (
-        original.policy_version != POLICY_VERSION
+        original.policy_version not in {POLICY_VERSION, POLICY_VERSION + "-intake"}
         or (original.scan_status != ScanStatus.CLEAN and not synthetic)
     ):
         reject("document_unapproved", "The evidence has not passed the required document inspection.", 409)
-    if not 0 < original.size <= MAX_FILE_BYTES or original.size != len(original.content) or (
+    size_limit = MAX_FILE_BYTES
+    if original.policy_version == POLICY_VERSION + "-intake":
+        size_limit = intake_file_limit(original.file_format)
+    if not 0 < original.size <= size_limit or original.size != len(original.content) or (
         sha256(original.content).hexdigest() != original.sha256 or original.sha256 != expected_hash
     ):
         reject("document_integrity", "The evidence original failed its integrity check.", 409)

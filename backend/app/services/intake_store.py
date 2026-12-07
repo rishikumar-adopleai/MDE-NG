@@ -27,12 +27,16 @@ from app.services.intake_processing import (
     DocumentProcessingError,
     process_document,
     retry_ai_summaries_for_document,
+    merge_summary_refresh,
 )
 from app.services.job_leases import claim_next, lease_active, lock_job
 from app.services.intake_view import (
     EVIDENCE_CATEGORIES,
     READABLE_EVIDENCE_BLOCKER,
     has_intake_evidence,
+    quarantine_reasons,
+    exception_reasons,
+    remaining_issue_holds,
     with_intake_views,
 )
 from app.services.workspace_store import get_state, save_next_state
@@ -102,6 +106,8 @@ def refresh_intake_work(state: dict, esr_id: str, now: str) -> None:
         blockers.append("Record the ESR receipt and AEP acknowledgement")
     documents = [state["evidenceDocumentsById"][key] for key in esr["evidenceDocumentIds"]
                  if key in state["evidenceDocumentsById"]]
+    if any(quarantine_reasons(doc) for doc in documents):
+        blockers.append("Document review required before Intake validation")
     pending_upload = any(item["classificationStatus"] in {"queued", "processing"} for item in documents)
     if not pending_upload and not has_intake_evidence(state, esr, documents):
         blockers.append(READABLE_EVIDENCE_BLOCKER)
@@ -258,7 +264,8 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
                 db.commit()
                 return
             esr = state["esrsById"][doc["esrId"]]
-            if not background_job_authorized(db, job.payload or {}, esr["id"]) or not publication_allowed():
+            if (doc.get("isExcluded") or document_id not in esr["evidenceDocumentIds"]
+                    or not background_job_authorized(db, job.payload or {}, esr["id"]) or not publication_allowed()):
                 job.status = "blocked"
                 db.commit()
                 return
@@ -271,11 +278,23 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
             now = timestamp()
             mismatch = result.get("quality", {}).get("claimantMatch") == "mismatch"
             suspicious = result.get("aiContentStatus") == "human-review-required"
+            sections = result.get("sections", [])
+            if doc.get("classificationSource") == "staff_verified" and len(sections) == 1:
+                section = sections[0]
+                section.update(category=doc["category"], classificationSource="staff_verified", lowConfidenceFallback=False)
+                section["issues"] = [v for v in section.get("issues", []) if not v.startswith("LOW_CONFIDENCE_FALLBACK")]
+                section["actionRequired"] = bool(section["issues"])
+                section["status"] = "needs-human-review" if section["issues"] else "indexed"
+                clear_reason(section, "LOW_CONFIDENCE_FALLBACK")
+                result.update(category=doc["category"], classificationSource="staff_verified", lowConfidenceFallback=False)
+                clear_reason(result, "LOW_CONFIDENCE_FALLBACK")
+                clear_reason(result.setdefault("quality", {}), "LOW_CONFIDENCE_FALLBACK")
             low_conf = bool(result.get("lowConfidenceFallback"))
             reason_codes = list(dict.fromkeys(result.get("reasonCodes") or []))
             if result.get("unreadablePages") and "OCR_TEXT_EMPTY" not in reason_codes:
                 reason_codes.append("OCR_TEXT_EMPTY")
-            sections = result.get("sections", [])
+            if mismatch and "CLAIMANT_MISMATCH" not in reason_codes:
+                reason_codes.append("CLAIMANT_MISMATCH")
             needs_review = bool(
                 result.get("error") or result.get("unreadablePages") or mismatch or suspicious
                 or (low_conf and len(sections) <= 1)
@@ -286,13 +305,19 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
                 "status": "needs-review" if needs_review or classification_review else "indexed",
                 "finishedAt": now,
             }
-            for key in ("summary", "error", "retryable", "aiUnavailable", "reasonCodes", "lowConfidenceFallback", "classificationSource"):
+            for key in (
+                "summary", "error", "retryable", "aiUnavailable", "reasonCodes",
+                "lowConfidenceFallback", "classificationSource",
+                "extractionMethod", "ocrApplied", "ocrConfidence",
+            ):
                 if key in result:
                     facts[key] = result[key]
             classification_source = result.get("classificationSource") or ("deterministic_fallback" if result.get("provider") in (None, "", "local", "none") else "primary_llm")
             facts["classificationSource"] = classification_source
             if reason_codes:
                 facts["reasonCodes"] = reason_codes
+            if "OCR_TEXT_EMPTY" in reason_codes:
+                facts["retryable"] = True
             pages = result.get("excerpts", [])
             facts["sources"] = pages
             if result.get("allPages"):
@@ -312,6 +337,13 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
                   classificationStatus="needs-human-review" if needs_review or classification_review else "indexed")
             issue_id = f"issue-{document_id}-processing"
             issues = state["intakeExceptionsById"]
+            # Retire obsolete worker findings after a successful new inspection.
+            # Current findings below are reopened with their fresh reasons.
+            for previous in issues.values():
+                if (previous.get("documentId") == document_id and previous.get("esrId") == esr["id"]
+                        and previous["id"].startswith(f"issue-{document_id}-sec-")
+                        and previous["status"] in {"open", "escalated"}):
+                    touch(previous, now, status="resolved", resolution="Source reprocessed.")
             if needs_review:
                 unreadable_msg = result.get("error") or f"{doc['unreadablePageCount']} page(s) have no readable text layer."
                 detail_msg = (
@@ -341,7 +373,7 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
                         **record(sec_issue_id, now), "esrId": esr["id"], "documentId": document_id,
                         "title": "Document section requires classification review", "status": "open",
                         "sourceReference": doc["sourceReference"], "kind": "metadata-incomplete",
-                        "reasonCode": "LOW_CONFIDENCE_FALLBACK",
+                        "sectionId": sec_id, "reasonCode": "LOW_CONFIDENCE_FALLBACK",
                         "detail": f"Confirm the category of the report starting on page {sec['startPage']}.",
                     }
                 if sec.get("isDuplicate"):
@@ -357,6 +389,7 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
                     sec_issue_id = f"issue-{document_id}-{sec_id}-mismatch"
                     issues[sec_issue_id] = {
                         **record(sec_issue_id, now), "esrId": esr["id"], "documentId": document_id,
+                        "sectionId": sec_id, "reasonCode": "CLAIMANT_MISMATCH",
                         "title": f"Claimant Mismatch: {sec['title']} (p. {sec['startPage']})", "status": "open",
                         "sourceReference": sec.get("sourceReference") or doc["sourceReference"],
                         "kind": "metadata-incomplete",
@@ -366,6 +399,7 @@ def finish_job(job_id: str, lease: str, document_id: str, result: dict) -> None:
                     sec_issue_id = f"issue-{document_id}-{sec_id}-unreadable"
                     issues[sec_issue_id] = {
                         **record(sec_issue_id, now), "esrId": esr["id"], "documentId": document_id,
+                        "sectionId": sec_id, "reasonCode": "OCR_TEXT_EMPTY",
                         "title": f"Unreadable Scanned Content: {sec['title']} (p. {sec['startPage']})", "status": "open",
                         "sourceReference": sec.get("sourceReference") or doc["sourceReference"],
                         "kind": "unreadable-pages",
@@ -408,7 +442,8 @@ def finish_summary_refresh(job_id: str, lease: str, result: dict | None) -> None
             esr_id, document_id = payload["esrId"], payload["documentId"]
             state = get_state(db, initialize=False)
             doc = state["evidenceDocumentsById"].get(document_id)
-            if not doc or not background_job_authorized(db, payload, esr_id) or not publication_allowed():
+            if (not doc or doc.get("isExcluded") or document_id not in state["esrsById"].get(esr_id, {}).get("evidenceDocumentIds", [])
+                    or not background_job_authorized(db, payload, esr_id) or not publication_allowed()):
                 status = "blocked"
             elif result is None:
                 status = "failed"
@@ -419,17 +454,24 @@ def finish_summary_refresh(job_id: str, lease: str, result: dict | None) -> None
                     status = "blocked"
                 else:
                     now = timestamp()
-                    processing = {**doc["processing"], "finishedAt": now}
-                    processing.update({key: result[key] for key in (
-                        "summary", "provider", "aiUnavailable", "retryable", "classificationSource",
-                    )})
-                    touch(doc, now, processing=processing, sections=result["sections"],
-                          category=result["category"], classificationSource=result["classificationSource"])
+                    changed = merge_summary_refresh(doc, result)
+                    if not changed:
+                        if not lease_active(lease):
+                            return
+                        job.status = "failed" if result["updates"] else "completed"
+                        worker_event(db, "document_summary_refreshed", job_id, payload, status=job.status)
+                        db.commit()
+                        return
+                    doc["processing"].update(finishedAt=now, aiUnavailable=False, retryable=False)
+                    touch(doc, now)
                     note = "Intake evidence summary was refreshed."
                     invalidate_stale_triage_plans(state, esr_id, now, note)
                     invalidate_stale_qa_reviews(state, esr_id, now, note, affected_doc_ids={document_id})
                     try:
-                        save_state(db, state, esr_id)
+                        revision = state["revision"]
+                        refresh_intake_work(state, esr_id, now)
+                        state.update(revision=revision + 1, updatedAt=now)
+                        save_next_state(db, revision, state)
                     except HTTPException as exc:
                         if exc.status_code != 409:
                             raise
@@ -442,7 +484,7 @@ def finish_summary_refresh(job_id: str, lease: str, result: dict | None) -> None
             return
 
 
-def background_job_authorized(db: Session, payload: dict, esr_id: str) -> bool:
+def background_job_authorized(db: Session, payload: dict, esr_id: str, *, state: dict | None = None) -> bool:
     from app.core.security import CurrentUser
     from app.security.authorization import require_case_access, staff_workspace_snapshot
     from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -455,29 +497,35 @@ def background_job_authorized(db: Session, payload: dict, esr_id: str) -> bool:
     try:
         principal = CurrentUser(user_id=str(actor_id), display_name="", role="staff",
                                 permissions=permissions)
-        require_case_access(db, principal, esr_id, get_state(db, initialize=False))
+        require_case_access(db, principal, esr_id, state if state is not None else get_state(db, initialize=False))
     except (PublicError, StarletteHTTPException):
         return False
     return True
 
 
-def worker_evidence_manifest(db: Session, payload: dict, esr_id: str, *, disclosure=False) -> dict | None:
+def worker_evidence_manifest(
+    db: Session, payload: dict, esr_id: str, *, disclosure=False, state: dict | None = None,
+) -> dict | None:
     from app.security.documents.access import evidence_scope
     from app.security.request_context import request_id
 
+    snapshot = state if state is not None else get_state(db, initialize=False)
+
     def check_case(case_id):
-        if not background_job_authorized(db, payload, case_id):
+        if not background_job_authorized(db, payload, case_id, state=snapshot):
             raise SecurityRejection(404, "case_access_denied", "Case not found.")
 
     try:
-        return evidence_scope(db, get_state(db, initialize=False), esr_id, check_case, disclosure=disclosure)
+        return evidence_scope(db, snapshot, esr_id, check_case, disclosure=disclosure)
     except SecurityRejection as exc:
         logger.warning("Worker evidence rejected. reason=%s request_id=%s", exc.reason, request_id.get())
         return None
 
 
-def worker_evidence_allowed(db: Session, payload: dict, esr_id: str, *, disclosure=False) -> bool:
-    return worker_evidence_manifest(db, payload, esr_id, disclosure=disclosure) is not None
+def worker_evidence_allowed(
+    db: Session, payload: dict, esr_id: str, *, disclosure=False, state: dict | None = None,
+) -> bool:
+    return worker_evidence_manifest(db, payload, esr_id, disclosure=disclosure, state=state) is not None
 
 
 def enqueue_triage_job(db: Session, esr_id: str, *, actor_id: str, force: bool = False,
@@ -514,7 +562,6 @@ def enqueue_triage_job(db: Session, esr_id: str, *, actor_id: str, force: bool =
 
 
 def finish_triage_job(job_id: str, lease: str, esr_id: str, *, force: bool = False) -> None:
-    from copy import deepcopy
 
     from app.services.triage_pipeline import run_triage_pipeline_for_state, triage_ai_attempted
     from app.services.triage_store import (
@@ -574,16 +621,16 @@ def finish_triage_job(job_id: str, lease: str, esr_id: str, *, force: bool = Fal
         with SessionLocal() as db:
             job = lock_job(db, job_id, lease)
             payload = dict(job.payload or {}) if job else {}
-            if not job or not background_job_authorized(db, payload, esr_id):
-                if job:
-                    job.status = "blocked"
-                    db.commit()
+            if not job:
                 return
-            actor = str(payload.get("authorizedActor") or "")
-            snapshot_state = get_state(db)
-        expected_digest = expected_digest or compute_current_esr_digest(snapshot_state, esr_id)
+            computed_state = get_state(db, initialize=False)
+            if not background_job_authorized(db, payload, esr_id, state=computed_state):
+                job.status = "blocked"
+                db.commit()
+                return
+        expected_digest = expected_digest or compute_current_esr_digest(computed_state, esr_id)
         allow_llm = external_provider_configured()
-        computed_state = deepcopy(snapshot_state)
+        # This request-local snapshot is detached. Only the checked ESR result is merged back.
         try:
             dossier = run_triage_pipeline_for_state(computed_state, esr_id, allow_llm=allow_llm, force=force)
         except Exception as exc:
@@ -593,7 +640,8 @@ def finish_triage_job(job_id: str, lease: str, esr_id: str, *, force: bool = Fal
                 if not job:
                     return
                 payload = dict(job.payload or {})
-                if not worker_evidence_allowed(db, payload, esr_id) or not publication_allowed():
+                state = get_state(db, initialize=False)
+                if not worker_evidence_allowed(db, payload, esr_id, state=state) or not publication_allowed():
                     job.status = "blocked"
                     if triage_job_id:
                         finalize_triage_job(db, triage_job_id, "blocked",
@@ -613,7 +661,6 @@ def finish_triage_job(job_id: str, lease: str, esr_id: str, *, force: bool = Fal
                     job.status = f"run:{int(time.time()) + backoff_sec:010d}"
                 else:
                     job.status = "dead-letter"
-                    state = get_state(db)
                     if esr := state.get("esrsById", {}).get(esr_id):
                         now = timestamp()
                         touch(esr, now, triageProcessing={
@@ -636,14 +683,14 @@ def finish_triage_job(job_id: str, lease: str, esr_id: str, *, force: bool = Fal
                 if not job:
                     return
                 payload = dict(job.payload or {})
-                if not worker_evidence_allowed(db, payload, esr_id) or not publication_allowed():
+                state = get_state(db, initialize=False)
+                if not worker_evidence_allowed(db, payload, esr_id, state=state) or not publication_allowed():
                     job.status = "blocked"
                     if triage_job_id:
                         finalize_triage_job(db, triage_job_id, "blocked", last_error="Authorization revoked before result persistence.")
                     db.commit()
                     return
                 actor = str(payload.get("authorizedActor") or "")
-                state = get_state(db)
                 esr = state["esrsById"].get(esr_id)
                 if esr is None:
                     if triage_job_id:
@@ -712,9 +759,9 @@ def process_next_job() -> bool:
     source_version = ""
     organization = None
     with SessionLocal() as db:
-        authorized = bool(esr_id and background_job_authorized(db, payload, esr_id))
+        state = get_state(db, initialize=False) if esr_id else {}
+        authorized = bool(esr_id and background_job_authorized(db, payload, esr_id, state=state))
         if authorized:
-            state = get_state(db, initialize=False)
             org = db.get(CaseOrganization, esr_id)
             organization = org.organization_id if org else None
             source_version = evidence_context_version(state, esr_id)
@@ -725,7 +772,7 @@ def process_next_job() -> bool:
                         db, payload["documentId"], esr_id, payload.get("sha256", ""), doc=doc,
                     )
                 else:
-                    authorized = worker_evidence_allowed(db, payload, esr_id)
+                    authorized = worker_evidence_allowed(db, payload, esr_id, state=state)
             except SecurityRejection as exc:
                 logger.warning("Document security blocked worker job (%s).", exc.reason)
                 authorized = False
@@ -764,9 +811,11 @@ def process_next_job() -> bool:
             if job is None or job.status != lease or not lease_active(lease):
                 return False
             latest_payload = job.payload or {}
-            if latest_payload != payload or not background_job_authorized(db, latest_payload, esr_id):
+            if latest_payload != payload:
                 return False
             state = get_state(db, initialize=False)
+            if not background_job_authorized(db, latest_payload, esr_id, state=state):
+                return False
             permissions = staff_workspace_snapshot(str(actor_id)) or frozenset()
             latest_org = db.get(CaseOrganization, esr_id)
             if latest_org is None or latest_org.organization_id != organization:
@@ -792,7 +841,9 @@ def process_next_job() -> bool:
                     verified_original(db, payload["documentId"], esr_id, payload["sha256"],
                                       doc=doc, disclosure=True)
                 else:
-                    return worker_evidence_allowed(db, latest_payload, esr_id, disclosure=not practice_only)
+                    return worker_evidence_allowed(
+                        db, latest_payload, esr_id, disclosure=not practice_only, state=state,
+                    )
                 return True
             except SecurityRejection as exc:
                 logger.warning("Document security blocked model disclosure (%s).", exc.reason)
@@ -840,13 +891,46 @@ def _run_authorized_job(job_id: str, task_name: str, lease: str, payload: dict, 
             local_only=local_only or original.scan_status == ScanStatus.SYNTHETIC,
         )
     except DocumentProcessingError:
-        result = {"error": "Document processing could not be completed."}
+        result = {"error": "Document processing could not be completed.", "retryable": True,
+                  "reasonCodes": ["OCR_TEXT_EMPTY"]}
     finish_job(job_id, lease, payload["documentId"], result)
 
 
 INTAKE_COMMANDS = frozenset({
     "recordIntakeReceipt", "reviewIntakeException", "completeDocumentProcessing", "validateIntake", "updateDocumentCategory",
 })
+
+
+def clear_reason(record: dict, reason: str) -> None:
+    record["reasonCodes"] = [code for code in record.get("reasonCodes", []) if code != reason]
+
+
+def finish_reason(state, doc, reason, section_id, now, note):
+    """Close only matching findings. Mixed findings retain the remaining reasons."""
+    for issue in state["intakeExceptionsById"].values():
+        if issue.get("documentId") != doc["id"] or issue["status"] not in {"open", "escalated"}:
+            continue
+        reasons = exception_reasons(issue)
+        if reason not in reasons:
+            continue
+        if issue["id"] == f"issue-{doc['id']}-processing":
+            if reason in quarantine_reasons(doc) or (doc.get("processing") or {}).get("error") or doc.get("aiContentStatus") == "human-review-required":
+                continue
+        elif section_id and issue.get("sectionId") != section_id and not issue["id"].startswith(f"issue-{doc['id']}-{section_id}-"):
+            continue
+        remaining = (reasons - {reason}) & quarantine_reasons(doc)
+        if remaining:
+            touch(issue, now, reasonCodes=sorted(remaining), reasonCode=sorted(remaining)[0],
+                  detail="Staff review required: " + ", ".join(sorted(remaining)))
+        else:
+            touch(issue, now, status="resolved", resolution=note)
+    pending = any(i.get("documentId") == doc["id"] and i["status"] in {"open", "escalated"}
+                  for i in state["intakeExceptionsById"].values())
+    review = pending or bool(quarantine_reasons(doc))
+    if doc.get("classificationStatus") in {"queued", "processing"}:
+        return
+    doc["classificationStatus"] = "needs-human-review" if review else "indexed"
+    doc.setdefault("processing", {})["status"] = "needs-review" if review else "indexed"
 
 
 def apply_intake_command(state: dict, action: str, args: list, actor: str) -> dict:
@@ -878,9 +962,12 @@ def apply_intake_command(state: dict, action: str, args: list, actor: str) -> di
               receiptReference=reference[:150] or f"LOCAL-ESR-{esr_id}")
         event = "intake-aep-recorded"
     elif action == "reviewIntakeException":
-        if not issue or issue["status"] not in {"open", "escalated"}:
+        doc = state["evidenceDocumentsById"].get(issue.get("documentId")) if issue else None
+        historical_hold = (issue and doc and issue["status"] == "resolved" and len(args) == 3
+                           and args[1] in {"excluded", "identity-verified"} and remaining_issue_holds(issue, doc))
+        if not issue or (issue["status"] not in {"open", "escalated"} and not historical_hold):
             raise PublicError(422, "This exception has already been dispositioned.")
-        if len(args) != 3 or args[1] not in ("resolved", "escalated", "excluded") or not isinstance(args[2], str) or not args[2].strip():
+        if len(args) != 3 or args[1] not in ("resolved", "escalated", "excluded", "identity-verified") or not isinstance(args[2], str) or not args[2].strip():
             raise PublicError(422, "Choose a disposition and enter a review note.")
         
         disposition = args[1]
@@ -897,9 +984,43 @@ def apply_intake_command(state: dict, action: str, args: list, actor: str) -> di
         ):
             raise PublicError(422, "Exclude the duplicate copy to keep the existing file.")
 
-        if disposition == "excluded":
+        if doc and (doc.get("esrId") != esr_id or doc_id not in linked):
+            raise PublicError(422, "The source is no longer attached to this case.")
+        reasons = exception_reasons(issue)
+        if disposition == "resolved" and (reasons or (doc and quarantine_reasons(doc) and issue["id"] == f"issue-{doc_id}-processing")):
+            raise PublicError(422, "Address the underlying document hold before resolving it.")
+
+        if disposition == "identity-verified":
+            if not doc or "CLAIMANT_MISMATCH" not in reasons:
+                raise PublicError(422, "Select a claimant identity finding to verify.")
+            sections = doc.get("sections") or []
+            affected = [s for s in sections if s.get("wrongPatient") or s.get("claimantMatch") == "mismatch"]
+            if len(affected) > 1 and not issue.get("sectionId") and issue["id"].endswith("-processing"):
+                raise PublicError(422, "Verify each mismatched section individually.")
+            section = next((s for s in affected if issue.get("sectionId") == s["sectionId"]
+                            or issue["id"].endswith(f"-{s['sectionId']}-mismatch")), None)
+            if section is None and len(affected) == 1:
+                section = affected[0]
+            verification = {"actor": actor, "at": now, "note": note, "sourceHash": doc.get("sourceHash")}
+            if section:
+                section.update(claimantMatch="aligned", wrongPatient=False, claimantMismatch=False,
+                               identityVerification=verification)
+                section["issues"] = [v for v in section.get("issues", []) if not v.lower().startswith("claimant mismatch")]
+                section["actionRequired"] = bool(section["issues"])
+                section["status"] = "needs-human-review" if section["actionRequired"] else "indexed"
+            if not any(s.get("wrongPatient") or s.get("claimantMatch") == "mismatch" for s in sections):
+                doc.setdefault("quality", {})["claimantMatch"] = "aligned"
+                clear_reason(doc["quality"], "CLAIMANT_MISMATCH")
+                clear_reason(doc.setdefault("processing", {}), "CLAIMANT_MISMATCH")
+                touch(doc, now, identityVerification=verification)
+            finish_reason(state, doc, "CLAIMANT_MISMATCH", section["sectionId"] if section else None, now, note)
+            object_id, event = doc_id, "intake-exception-resolved"
+        elif disposition == "excluded":
             touch(issue, now, status="resolved", resolution=f"Excluded: {note}")
             if doc_id:
+                for related in state["intakeExceptionsById"].values():
+                    if related.get("documentId") == doc_id and related.get("esrId") == esr_id and related["status"] in {"open", "escalated"}:
+                        touch(related, now, status="resolved", resolution=f"Source excluded: {note}")
                 if doc_id in esr.get("evidenceDocumentIds", []):
                     esr["evidenceDocumentIds"] = [d for d in esr["evidenceDocumentIds"] if d != doc_id]
                 for cid in esr.get("contentionIds", []):
@@ -913,19 +1034,19 @@ def apply_intake_command(state: dict, action: str, args: list, actor: str) -> di
             event = "intake-exception-resolved"
         elif disposition == "resolved":
             touch(issue, now, status="resolved", resolution=note)
-            if doc_id:
-                doc = state["evidenceDocumentsById"].get(doc_id)
-                if doc:
-                    touch(doc, now, classificationStatus="indexed", isDuplicate=False, duplicateOf=None)
-                    if "quality" in doc and isinstance(doc["quality"], dict):
-                        doc["quality"]["isDuplicate"] = False
-                    if "sections" in doc and isinstance(doc["sections"], list):
-                        for sec in doc["sections"]:
-                            sec["isDuplicate"] = False
-                            sec["duplicateOf"] = None
-                            sec["actionRequired"] = False
-                            sec["status"] = "indexed"
-                            sec["issues"] = [i for i in sec.get("issues", []) if not i.lower().startswith("possible duplicate")]
+            for section in (doc or {}).get("sections", []):
+                if issue["id"] == f"issue-{doc_id}-{section.get('sectionId')}-duplicate":
+                    section.update(isDuplicate=False, duplicateOf=None)
+                    section["issues"] = [v for v in section.get("issues", []) if not v.lower().startswith("possible duplicate")]
+                    section["actionRequired"] = bool(section["issues"] or section.get("wrongPatient") or section.get("unreadable") or section.get("lowConfidenceFallback"))
+                    section["status"] = "needs-human-review" if section["actionRequired"] else "indexed"
+            if doc and issue.get("kind") in {"possible-duplicate", "duplicate-document"}:
+                touch(doc, now, isDuplicate=False, duplicateOf=None)
+            if doc and not quarantine_reasons(doc) and not any(
+                i.get("documentId") == doc_id and i["status"] in {"open", "escalated"}
+                for i in state["intakeExceptionsById"].values()
+            ):
+                touch(doc, now, classificationStatus="indexed")
             object_id = doc_id or esr_id
             event = "intake-exception-resolved"
         else:
@@ -959,63 +1080,30 @@ def apply_intake_command(state: dict, action: str, args: list, actor: str) -> di
             raise HTTPException(422, f"Invalid category {new_category}.")
 
         sections = doc.get("sections", [])
-        if section_id:
-            section = next((item for item in sections if item.get("sectionId") == section_id), None)
-            if section is None:
-                raise PublicError(404, "Document section not found.")
-            was_low_confidence = section.get("lowConfidenceFallback")
-            section.update(
-                category=new_category,
-                userReclassified=True,
-                classificationSource="staff_verified",
-                status="indexed",
-                actionRequired=False,
-                issues=[],
-                lowConfidenceFallback=False,
-            )
-            if len(sections) == 1:
-                doc["category"] = new_category
-                doc["classificationSource"] = "staff_verified"
-                if isinstance(doc.get("processing"), dict):
-                    doc["processing"]["classificationSource"] = "staff_verified"
-            touch(doc, now, userReclassified=True)
-            for k, issue in list(state["intakeExceptionsById"].items()):
-                if issue.get("documentId") == doc_id and section_id in k and issue["status"] == "open":
-                    touch(issue, now, status="resolved", resolution=f"Category confirmed as {new_category} by staff.")
-            processing = doc.get("processing") or {}
-            if len(sections) == 1 and processing.get("reasonCodes") == ["LOW_CONFIDENCE_FALLBACK"]:
-                issue = state["intakeExceptionsById"].get(f"issue-{doc_id}-processing")
-                if issue and issue.get("reasonCode") == "LOW_CONFIDENCE_FALLBACK":
-                    touch(issue, now, status="resolved", resolution="Category confirmed by staff.")
-            if (
-                was_low_confidence
-                and not any(item.get("lowConfidenceFallback") for item in sections)
-                and not any(
-                    item.get("documentId") == doc_id and item["status"] == "open"
-                    for item in state["intakeExceptionsById"].values()
-                )
-            ):
-                processing.update(lowConfidenceFallback=False, status="indexed")
-                processing["reasonCodes"] = [
-                    code for code in processing.get("reasonCodes", [])
-                    if code != "LOW_CONFIDENCE_FALLBACK"
-                ]
-                doc["classificationStatus"] = "indexed"
-        else:
-            if len(sections) == 1:
-                sections[0].update(
-                    category=new_category,
-                    userReclassified=True,
-                    classificationSource="staff_verified",
-                    lowConfidenceFallback=False,
-                )
-            if isinstance(doc.get("processing"), dict):
-                doc["processing"]["classificationSource"] = "staff_verified"
-                doc["processing"]["lowConfidenceFallback"] = False
-            touch(doc, now, category=new_category, userReclassified=True, classificationSource="staff_verified", classificationStatus="indexed")
-            issue_id = f"issue-{doc_id}-processing"
-            if issue_id in state["intakeExceptionsById"]:
-                touch(state["intakeExceptionsById"][issue_id], now, status="resolved", resolution=f"Category manually confirmed as {new_category} by staff.")
+        if doc_id not in esr["evidenceDocumentIds"] or doc.get("isExcluded"):
+            raise PublicError(422, "Select an attached document.")
+        if not section_id and len(sections) > 1:
+            raise PublicError(422, "Confirm the category of an individual logical document.")
+        section = next((s for s in sections if s.get("sectionId") == section_id), None) if section_id else next(iter(sections), None)
+        if section_id and section is None:
+            raise PublicError(404, "Document section not found.")
+        if section:
+            section.update(category=new_category, userReclassified=True, classificationSource="staff_verified", lowConfidenceFallback=False)
+            clear_reason(section, "LOW_CONFIDENCE_FALLBACK")
+            section["issues"] = [v for v in section.get("issues", []) if not v.startswith("LOW_CONFIDENCE_FALLBACK")]
+            section["actionRequired"] = bool(section["issues"] or section.get("unreadable") or section.get("wrongPatient") or section.get("isDuplicate"))
+            section["status"] = "needs-human-review" if section["actionRequired"] else "indexed"
+        processing = doc.setdefault("processing", {})
+        if len(sections) <= 1:
+            doc.update(category=new_category, classificationSource="staff_verified")
+            processing["classificationSource"] = "staff_verified"
+        if not any(s.get("lowConfidenceFallback") for s in sections):
+            processing["lowConfidenceFallback"] = False
+            clear_reason(processing, "LOW_CONFIDENCE_FALLBACK")
+            clear_reason(doc.setdefault("quality", {}), "LOW_CONFIDENCE_FALLBACK")
+        touch(doc, now, userReclassified=True)
+        finish_reason(state, doc, "LOW_CONFIDENCE_FALLBACK", section.get("sectionId") if section else None,
+                      now, f"Category confirmed as {new_category} by staff.")
         object_id = doc_id
         event = "intake-document-reviewed"
     else:

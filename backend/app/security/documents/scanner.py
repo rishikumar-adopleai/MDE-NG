@@ -117,14 +117,14 @@ def scan(content: bytes, *, synthetic: bool) -> ScanResult:
 
 def inspect_document(
     filename: str, content: bytes, declared: str | None = None,
-    *, synthetic: bool, allowed: frozenset[str] = DOCUMENT_EXTENSIONS,
+    *, synthetic: bool, allowed: frozenset[str] = DOCUMENT_EXTENSIONS, intake: bool = False,
 ) -> tuple[str, ScanResult]:
-    extension = validate_document(filename, content, declared, allowed=allowed)
+    extension = validate_document(filename, content, declared, allowed=allowed, intake=intake)
     result = scan(content, synthetic=synthetic)
     if result.status == ScanStatus.DETECTED:
         reject("document_malware", "The document did not pass security inspection.")
     if result.status not in {ScanStatus.CLEAN, ScanStatus.SYNTHETIC}:
         reject("document_scan_" + result.status, "Document security inspection is unavailable.", 503)
-    if extension not in {".txt", ".xml", ".zip"}:
-        inspect_binary(extension, content, display_name=filename)
+    if extension not in {".txt", ".md", ".json", ".xml", ".zip"}:
+        inspect_binary(extension, content, display_name=filename, intake=intake)
     return extension, result

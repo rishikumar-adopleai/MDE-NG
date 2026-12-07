@@ -6,6 +6,7 @@ services:
     env_file: .env
     environment:
       APP_ENV: dev
+      AUTH_ALLOW_DEV_DOCKER_HTTP: "true"
       DATABASE_URL: sqlite:////srv/backend/data/mde-ng-dev.sqlite3
       AUTH_DATABASE_PATH: /srv/backend/data/mde-ng-accounts.sqlite3
     volumes:

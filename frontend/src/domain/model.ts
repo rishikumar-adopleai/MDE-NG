@@ -446,7 +446,7 @@ export interface EvidenceDocument extends VersionedEntity {
         value: string;
         units: string;
         referenceRange: string;
-        flag: 'normal' | 'abnormal' | 'critical';
+        flag: 'normal' | 'abnormal' | 'critical' | 'high' | 'low' | 'unknown';
       }[];
     }[];
   };
@@ -472,6 +472,8 @@ export interface EvidenceExcerpt {
 }
 
 export interface IntakeException extends VersionedEntity {
+  protectedReasons?: string[];
+  outstandingHold?: boolean;
   esrId: EntityId;
   documentId?: EntityId;
   duplicateOfDocumentId?: EntityId;
@@ -870,6 +872,7 @@ export interface WorkspaceState {
 }
 
 export interface LogicalDocument {
+  lowConfidenceFallback?: boolean;
   id: string;
   parentDocumentId: EntityId;
   sectionId: string;
@@ -903,7 +906,7 @@ export interface LogicalDocument {
         value: string;
         units: string;
         referenceRange: string;
-        flag: 'normal' | 'abnormal' | 'critical';
+        flag: 'normal' | 'abnormal' | 'critical' | 'high' | 'low' | 'unknown';
       }[];
     }[];
   };
@@ -929,6 +932,8 @@ export interface AiOrganizerSummary {
   totalPhysicalFiles?: number;
   totalPhysicalMedicalFiles?: number;
   totalLogicalDocs?: number;
+  uniqueLogicalDocs?: number;
+  originalPdfPages?: number;
   totalMedicalDocs: number;
   totalMetadataDocs: number;
   totalMedicalPages: number;
