@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Never
 
-from app.security.documents.budget import remaining_seconds
+from app.security.documents.budget import compute_ocr_timeout_seconds, remaining_seconds
 from app.security.documents.policy import INTAKE_FILE_BYTES, INTAKE_MAX_PAGES, MAX_FILE_BYTES, MAX_IMAGE_PIXELS, MAX_PAGES, reject
 
 _parser_slots = BoundedSemaphore(2)
@@ -67,8 +67,13 @@ def inspect_binary(
             command.append("intake-limits")
         if static_forms and extension == ".pdf":
             command.append("static-form")
-        parser_timeout = 45 if action in {"extract-intake", "extract-fixture"} else (30 if intake else 15)
-        result = subprocess.run(
+        parser_timeout = (
+            compute_ocr_timeout_seconds(MAX_PAGES)
+            if action in {"extract", "extract-intake", "extract-fixture"}
+            else (30.0 if intake else 15.0)
+        )
+        sub_timeout = remaining_seconds(parser_timeout)
+        proc = subprocess.Popen(
             command,
             cwd=_backend_root,
             env={
@@ -77,16 +82,33 @@ def inspect_binary(
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "OMP_THREAD_LIMIT": "1",
             },
-            input=content,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=remaining_seconds(parser_timeout),
-            check=False,
         )
-        if result.returncode or len(result.stdout) > 4 * 1024**2:
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(content)
+            proc.stdin.close()
+            stdout_data = proc.stdout.read(4 * 1024**2 + 1)
+            proc.stdout.close()
+            try:
+                proc.wait(timeout=min(2.0, sub_timeout))
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        except Exception:
+            proc.kill()
+            proc.wait()
+            raise
+        if (proc.returncode not in (0, None) and not stdout_data) or len(stdout_data) > 4 * 1024**2:
             failure("document_binary_unsafe", _binary_rejections["document_binary_unsafe"])
         try:
-            response = json.loads(result.stdout)
+            response = json.loads(stdout_data)
         except (ValueError, UnicodeError):
             response = None
         if not isinstance(response, dict):
@@ -269,12 +291,12 @@ def _ocr_pil_image(pil_image, *, intake: bool = False) -> tuple[str, int]:
     png_bytes = buf.getvalue()
 
     proc = subprocess.run(
-        ["tesseract", "stdin", "stdout", "-l", "eng", *(["--oem", "1", "--psm", "6"] if intake else []), "tsv"],
+        ["tesseract", "stdin", "stdout", "-l", "eng", "--oem", "1", "--psm", "3", "tsv"],
         input=png_bytes,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         env={"PATH": os.defpath, "OMP_THREAD_LIMIT": "1"},
-        timeout=8,
+        timeout=15,
         check=False,
     )
     if proc.returncode != 0:
@@ -362,15 +384,20 @@ def _extract_text(document, *, text_only: bool = False, intake: bool = False) ->
             import pymupdf
             from PIL import Image
 
-            dpi = 220 if intake else 280
+            dpi = 200
             scale = dpi / 72
             check_pixels(round(page.rect.width * scale), round(page.rect.height * scale))
+            pix = None
             try:
-                colorspace = pymupdf.csGRAY if intake else pymupdf.csRGB
-                pix = page.get_pixmap(dpi=dpi, colorspace=colorspace, alpha=False)
-                with Image.frombytes("L" if intake else "RGB", (pix.width, pix.height), pix.samples) as image:
+                pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY, alpha=False)
+                with Image.frombytes("L", (pix.width, pix.height), pix.samples) as image:
+                    del pix
+                    pix = None
                     ocr_text, page_conf = _ocr_pil_image(image, intake=intake)
             except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
+                if pix is not None:
+                    del pix
+                    pix = None
                 if not intake:
                     try:
                         ocr_text = page.get_textpage_ocr().extractText() or ""

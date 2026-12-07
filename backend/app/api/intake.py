@@ -374,6 +374,7 @@ def extract_metadata_from_extracted_files(extracted: list[tuple[str, bytes]]) ->
     all_text_blocks = []
     total_pages = 0
     instructions_found = ""
+    ocr_pending = False
 
     for fn, ct in extracted:
         lower_fn = fn.lower()
@@ -385,22 +386,22 @@ def extract_metadata_from_extracted_files(extracted: list[tuple[str, bytes]]) ->
             total_pages += preview["pageCount"]
             if "text" in preview:
                 pdf_text = preview["text"]
-                all_text_blocks.append((fn, pdf_text))
-                if "instruction" in lower_fn or "va special examination instructions" in pdf_text.lower():
-                    instructions_found = pdf_text
+                if len(pdf_text.strip()) >= 30:
+                    all_text_blocks.append((fn, pdf_text))
+                    if "instruction" in lower_fn or "va special examination instructions" in pdf_text.lower():
+                        instructions_found = pdf_text
+                else:
+                    ocr_pending = True
+            else:
+                ocr_pending = True
         elif lower_fn.endswith((".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp")):
             ext = "." + lower_fn.rsplit(".", 1)[-1]
             preview = inspect_binary(
-                ext, ct, action="extract-intake" if len(all_text_blocks) < 6 else "inspect",
+                ext, ct, action="inspect",
                 display_name=fn, intake=True,
             )
             total_pages += preview["pageCount"]
-            pages_map = preview.get("pages") or {}
-            img_text = "\n".join(str(v) for v in pages_map.values() if v).strip()
-            if img_text:
-                all_text_blocks.append((fn, img_text))
-                if "instruction" in lower_fn or "va special examination instructions" in img_text.lower():
-                    instructions_found = img_text
+            ocr_pending = True
         elif lower_fn.endswith(".txt"):
             try:
                 txt = ct.decode("utf-8", errors="ignore")
